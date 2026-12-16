@@ -1,0 +1,10 @@
+dist/
+*.exe
+*.zip
+*.lnk
+*.sqlite*
+*.log
+check.txt
+layout-test.txt
+smoke.txt
+preview*.png
