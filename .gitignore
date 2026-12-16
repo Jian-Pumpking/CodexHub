@@ -8,3 +8,5 @@ check.txt
 layout-test.txt
 smoke.txt
 preview*.png
+next/preview/
+workspace.json
