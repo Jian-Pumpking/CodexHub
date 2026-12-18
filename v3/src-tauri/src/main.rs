@@ -127,7 +127,7 @@ async fn connect(
                         }
                         initialized = true;
                     }
-                    if msg["method"] == "account/updated" && initialized {
+                    if requires_reconnect(initialized, &msg) {
                         reason = "登录状态已变化，请重连以确认身份";
                         break;
                     }
@@ -139,6 +139,67 @@ async fn connect(
         emit(json!({"method":"hub/disconnected","params":{"reason":reason}}));
     });
     Ok(())
+}
+
+// The CLI reports routing discovery for the same authenticated owner.
+// Never use a timing window: a real logout can race the handshake.
+fn requires_reconnect(initialized: bool, msg: &Value) -> bool {
+    if !initialized || msg["method"] != "account/updated" {
+        return false;
+    }
+    let params = &msg["params"];
+    let same_owner = params["reason"] == "workspaceRoutingReady"
+        && params.get("authMode").is_none_or(|mode| mode == "chatgpt");
+    !same_owner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(params: Value) -> Value {
+        json!({"method":"account/updated", "params":params})
+    }
+
+    #[test]
+    fn routing_ready_does_not_disconnect_either_account() {
+        let ready = update(
+            json!({"reason":"workspaceRoutingReady","authMode":"chatgpt","planType":"plus"}),
+        );
+        let mut connected = [true, true];
+        for index in [0, 1, 0] {
+            connected[index] &= !requires_reconnect(true, &ready);
+        }
+        assert_eq!(connected, [true, true]);
+        assert!(!requires_reconnect(
+            true,
+            &update(json!({"reason":"workspaceRoutingReady"}))
+        ));
+        connected[1] &= !requires_reconnect(true, &update(json!({"authMode":null})));
+        assert_eq!(connected, [true, false]);
+    }
+
+    #[test]
+    fn unknown_or_missing_reason_cannot_bypass_identity_check() {
+        for params in [
+            json!({}),
+            json!({"authMode":"chatgpt","reason":null}),
+            json!({"authMode":"chatgpt","reason":"identityChanged"}),
+            json!({"reason":"workspaceRoutingReady","authMode":null}),
+            json!({"reason":"workspaceRoutingReady","authMode":"apikey"}),
+        ] {
+            assert!(requires_reconnect(true, &update(params)));
+        }
+    }
+
+    #[test]
+    fn other_events_and_pre_handshake_behavior_are_unchanged() {
+        assert!(!requires_reconnect(false, &update(json!({}))));
+        assert!(!requires_reconnect(
+            true,
+            &json!({"method":"account/rateLimits/updated"})
+        ));
+    }
 }
 
 #[tauri::command]

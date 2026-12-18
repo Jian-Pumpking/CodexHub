@@ -1,6 +1,6 @@
 # Codex Hub
 
-**[Codex Hub 3.0 Alpha 1 开发版](v3/README.md)** 已在独立的 `v3/` 目录开发，使用 Rust、Tauri 2 和 React，支持多个本地账号、按项目整理会话及流式回复。下方仍为原有版本的使用和下载说明。
+**[Codex Hub 3.0 Alpha 2 开发版](v3/README.md)** 已在独立的 `v3/` 目录开发，使用 Rust、Tauri 2 和 React，支持多个本地账号、按项目整理会话及流式回复。下方仍为原有版本的使用和下载说明。
 
 在 Windows 上使用两个 Codex 账号。**Next** 在一个窗口内切换主副账号，**经典版** 管理两个独立的官方桌面窗口。两个版本可以并存。
 

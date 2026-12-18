@@ -1,4 +1,4 @@
-# Codex Hub 3.0 Alpha 1
+# Codex Hub 3.0 Alpha 2
 
 Windows x64 桌面工作台。此目录独立于经典版和 `next/`，无需迁移 2.0.3 配置。Rust 管理每个账号的 Codex app-server 子进程，Tauri 2 提供本机窗口和目录选择，React 负责会话视图。
 
