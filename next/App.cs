@@ -119,8 +119,7 @@ namespace HubNext
                 };
                 x.Completed = () =>
                 {
-                    drafts[x.Index].Remove(DraftKey(x));
-                    drafts[x.Index].Remove("|" + x.Folder);
+                    // Only inactive conversations own cached drafts.
                     x.Unseen = Active != x.Index || !Win.IsActive;
                     if (x.Unseen && tray != null)
                         tray.ShowBalloonTip(2800, "Codex Hub Next", x.Label + " · 本轮任务已结束", Forms.ToolTipIcon.Info);
@@ -586,7 +585,10 @@ namespace HubNext
 
         void SaveDraft(Session x)
         {
-            drafts[x.Index][DraftKey(x)] = x.Draft;
+            if (x.Draft.Length == 0)
+                drafts[x.Index].Remove(DraftKey(x));
+            else
+                drafts[x.Index][DraftKey(x)] = x.Draft;
         }
 
         void GetDraft(Session x)
@@ -607,6 +609,9 @@ namespace HubNext
                 return;
             SaveDraft(x);
             await x.Load(e);
+            // A failed read leaves the original editor active.
+            if (x.ThreadId != e.Id)
+                drafts[x.Index].Remove(DraftKey(x));
             if (x.ThreadId == e.Id)
             {
                 x.Writable = false;
@@ -1010,8 +1015,18 @@ namespace HubNext
                 if (demo.ThreadId != "" || demo.Folder != "" || drafts[0][@"demo1|D:\Demo\Codex Hub Next"] != "会话草稿" || recent.Children.Count != 4)
                     throw new Exception("Back to all and keep draft");
                 demo.Scope = demo.Folder = @"D:\Demo\Codex Hub Next";
+                views[0].Edit.Text = "项目新会话草稿";
+                SaveDraft(demo);
                 demo.ThreadId = "demo1";
+                GetDraft(demo);
+                if (views[0].Edit.Text != "会话草稿")
+                    throw new Exception("History draft not restored");
+                demo.Draft = "";
+                views[0].Restore();
+                demo.Completed();
                 Back(demo);
+                if (views[0].Edit.Text != "项目新会话草稿" || drafts[0].ContainsKey(DraftKey(demo)))
+                    throw new Exception("Completed history turn lost the new chat draft");
                 if (demo.Folder != demo.Scope || recent.Children.Count != 3 || allProjects.Visibility != Visibility.Visible)
                     throw new Exception("Return to explicit project");
                 Snapshot("project-home");
