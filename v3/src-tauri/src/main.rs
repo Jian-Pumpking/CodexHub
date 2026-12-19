@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod auth;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -18,7 +19,21 @@ use tokio::{
 type Outbound = (Value, oneshot::Sender<()>);
 type Tx = mpsc::Sender<Outbound>;
 #[derive(Default)]
-struct Pool(Mutex<HashMap<String, (String, Tx)>>);
+struct Pool(Mutex<Registry>);
+#[derive(Default)]
+struct Registry {
+    active: HashMap<String, (String, Tx, PathBuf)>,
+    login: Option<auth::Pending>,
+}
+impl Registry {
+    fn in_use(&self, path: &Path) -> bool {
+        self.active.values().any(|(_, _, home)| same(home, path))
+            || self
+                .login
+                .as_ref()
+                .is_some_and(|login| same(&login.home, path))
+    }
+}
 
 fn locate() -> Result<PathBuf, String> {
     let installed = env::var_os("LOCALAPPDATA")
@@ -40,7 +55,7 @@ fn locate() -> Result<PathBuf, String> {
         .ok_or("未找到 codex.exe，请安装 Codex CLI 并检查 PATH".into())
 }
 fn same(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(),b.canonicalize()),(Ok(x),Ok(y)) if x==y)
+    matches!((a.canonicalize(),b.canonicalize()),(Ok(x),Ok(y)) if x==y || (cfg!(windows) && x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())))
 }
 
 #[tauri::command]
@@ -52,31 +67,17 @@ async fn folder() -> Option<String> {
 }
 
 #[tauri::command]
-fn disconnect(pool: State<Pool>, key: String) {
-    pool.0.lock().unwrap().remove(&key);
-}
-
-#[tauri::command]
-async fn connect(
-    app: AppHandle,
-    pool: State<'_, Pool>,
-    key: String,
-    epoch: String,
-    home: String,
-) -> Result<(), String> {
-    let profile = PathBuf::from(env::var_os("USERPROFILE").ok_or("缺少 USERPROFILE")?);
-    let root = if home.starts_with("~/") {
-        profile.join(&home[2..])
-    } else {
-        PathBuf::from(home)
-    };
-    if !root.is_absolute() || !root.is_dir() {
-        return Err("账号目录不存在，请先使用 Codex CLI 在该目录登录".into());
+fn disconnect(pool: State<Pool>, key: String, epoch: String) {
+    let mut state = pool.0.lock().unwrap();
+    if state.active.get(&key).is_some_and(|(e, _, _)| e == &epoch) {
+        state.active.remove(&key);
     }
+}
+fn server(root: &Path) -> Result<Command, String> {
     let mut cmd = Command::new(locate()?);
     cmd.args(["app-server", "--listen", "stdio://"])
-        .env("CODEX_HOME", &root)
-        .current_dir(profile)
+        .env("CODEX_HOME", root)
+        .current_dir(env::var_os("USERPROFILE").ok_or("缺少 USERPROFILE")?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -94,14 +95,36 @@ async fn connect(
     ] {
         cmd.env_remove(name);
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    Ok(cmd)
+}
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    pool: State<'_, Pool>,
+    key: String,
+    epoch: String,
+    home: String,
+) -> Result<bool, String> {
+    let root = auth::resolve(&home)?;
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    let (tx, mut rx) = mpsc::channel::<Outbound>(64);
+    let mut child = {
+        let mut state = pool.0.lock().unwrap();
+        if state.in_use(&root) || state.active.contains_key(&key) {
+            return Err("该账号目录正在使用，请检查其他标签。".into());
+        }
+        let child = server(&root)?
+            .spawn()
+            .map_err(|_| "无法启动 Codex 服务，请检查客户端安装。")?;
+        state
+            .active
+            .insert(key.clone(), (epoch.clone(), tx, root.clone()));
+        child
+    };
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (tx, mut rx) = mpsc::channel::<Outbound>(64);
-    pool.0
-        .lock()
-        .unwrap()
-        .insert(key.clone(), (epoch.clone(), tx));
     tauri::async_runtime::spawn(async move {
         let emit = |msg: Value| {
             let _ = app.emit("codex", json!({"key":key,"epoch":epoch,"msg":msg}));
@@ -145,7 +168,7 @@ async fn connect(
         let _ = child.kill().await;
         emit(json!({"method":"hub/disconnected","params":{"reason":reason}}));
     });
-    Ok(())
+    Ok(true)
 }
 
 // The CLI reports routing discovery for the same authenticated owner.
@@ -220,9 +243,10 @@ async fn packet(
         .0
         .lock()
         .unwrap()
+        .active
         .get(&key)
-        .filter(|(e, _)| e == &epoch)
-        .map(|(_, tx)| tx.clone())
+        .filter(|(e, _, _)| e == &epoch)
+        .map(|(_, tx, _)| tx.clone())
         .ok_or("连接已失效")?;
     match data["method"].as_str() {
         Some(
@@ -296,7 +320,11 @@ fn main() {
             disconnect,
             folder,
             packet,
-            memory_mode
+            memory_mode,
+            auth::sign_in,
+            auth::cancel_sign_in,
+            auth::check_import,
+            auth::home_missing
         ])
         .run(tauri::generate_context!())
         .expect("无法启动 Codex Hub");

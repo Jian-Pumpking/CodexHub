@@ -659,3 +659,127 @@ th {
   font-weight: 600;
   flex-shrink: 0;
 }
+.loginForm label {
+  font-weight: 600;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.loginForm input,
+.accountPath {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 12px;
+  background: var(--side);
+  width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.loginForm input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+.loginForm p,
+.loginWait p {
+  line-height: 1.65;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.signIn {
+  font-weight: 600;
+  width: 100%;
+  min-height: 46px;
+  margin: 16px 0 12px;
+}
+.signIn svg:last-child {
+  height: 14px;
+}
+.loginNote {
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--muted);
+  display: flex;
+  gap: 8px;
+  padding: 6px;
+}
+.loginNote svg {
+  margin-top: 2px;
+  color: var(--green);
+}
+.advanced {
+  width: 100%;
+  border-radius: 0;
+  border-top: 1px solid var(--line);
+  margin-top: 15px;
+  padding: 16px 4px 5px;
+  color: var(--muted);
+  font-size: 13px;
+  justify-content: flex-start;
+}
+.loginForm button.accountPath {
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+button.linkButton,
+.reauth {
+  margin: 6px auto 0;
+  color: var(--accent);
+  font-size: 13px;
+}
+.reauth {
+  margin: 12px 0;
+}
+.loginForm .tools {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.loginForm .error,
+.loginWait .error {
+  margin-top: 10px;
+  padding: 9px;
+  border-radius: 8px;
+}
+.loginWait {
+  text-align: center;
+  padding: 8px 6px;
+}
+.loginWait h2 {
+  font-size: 18px;
+  margin: 14px 0 4px;
+}
+.loginWait small {
+  line-height: 1.65;
+  white-space: normal;
+}
+.loginWait button {
+  margin: 18px auto 0;
+  background: var(--side);
+  padding: 9px 25px;
+}
+.loginIcon {
+  display: grid;
+  place-items: center;
+  background: var(--soft);
+  width: 52px;
+  height: 52px;
+  color: var(--accent);
+  margin: auto;
+  border-radius: 16px;
+}
+.loginIcon svg {
+  width: 25px;
+  height: 25px;
+}
+.loginSummary {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin-bottom: 18px;
+}
+.loginSummary b {
+  border-radius: 12px;
+  padding: 10px 15px;
+  color: white;
+}
+.loginSummary div {
+  min-width: 0;
+}

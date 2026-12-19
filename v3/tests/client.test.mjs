@@ -4,15 +4,17 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 
 globalThis.window = globalThis;
-let write;
+let write, native;
 mockIPC(
   (cmd, args) => {
     if (cmd === "packet") return write(args.data, args.key);
+    if (native) return native(cmd, args);
     assert.ok(["connect", "disconnect"].includes(cmd), cmd);
   },
   { shouldMockEvents: true },
 );
-const { Account, accounts, listening } = await import("../src/client.ts");
+const { Account, accounts, listening, BrowserLogin, importProfile } =
+  await import("../src/client.ts");
 await listening;
 
 function account(key = "A") {
@@ -25,6 +27,7 @@ function account(key = "A") {
 
 beforeEach(() => {
   accounts.clear();
+  native = undefined;
   write = () => {
     throw Error("unexpected packet");
   };
@@ -340,6 +343,9 @@ test("quota depletion during thread setup prevents turn/start", async () => {
   await a.send();
   assert.deepEqual(calls, ["thread/start"]);
   assert.equal(a.chat.draft, "pending");
+  a.fresh("D:/one");
+  assert.equal(a.chat.draft, "pending");
+  assert.equal(a.chat.id, "");
   assert.equal(a.busy, false);
 });
 
@@ -522,13 +528,11 @@ test("two active accounts keep independent output and failures for identical thr
   prepare(a, "first");
   prepare(b, "second");
   write = (p, key) =>
-    accounts
-      .get(key)
-      .receive({
-        id: p.id,
-        result:
-          p.method === "turn/start" ? { turn: { id: "run" } } : { data: [] },
-      });
+    accounts.get(key).receive({
+      id: p.id,
+      result:
+        p.method === "turn/start" ? { turn: { id: "run" } } : { data: [] },
+    });
   await Promise.all([a.send(), b.send()]);
   for (const client of [a, b]) {
     await emit("codex", {
@@ -558,4 +562,181 @@ test("two active accounts keep independent output and failures for identical thr
   assert.equal(a.chat.messages.at(-1).text, "A".repeat(4096));
   notify(a, "turn/completed", { turn: { id: "run", status: "completed" } });
   assert.ok(!a.busy && !a.chat.draft);
+});
+test("failed quota lookup with explicit usage denial blocks both thread and turn creation", async () => {
+  const a = account();
+  a.fresh("D:/one");
+  a.chat.draft = "not sent";
+  const methods = [];
+  write = (p) => {
+    methods.push(p.method);
+    a.receive({
+      id: p.id,
+      error: {
+        message: "denied",
+        data: { codexErrorInfo: "usageLimitExceeded" },
+      },
+    });
+  };
+  await a.refreshQuota();
+  await a.send();
+  assert.equal(a.quota, 0);
+  assert.deepEqual(methods, ["account/rateLimits/read"]);
+  assert.equal(a.chat.draft, "not sent");
+});
+
+test("disconnect after a terminal error restores the exact prompt and preserves the failure label", async () => {
+  const a = account();
+  prepare(a);
+  const original = a.chat.draft;
+  write = (p) => a.receive({ id: p.id, result: { turn: { id: "running" } } });
+  await a.send();
+  notify(a, "error", {
+    turnId: "running",
+    willRetry: false,
+    error: { codexErrorInfo: "usageLimitExceeded" },
+  });
+  await a.close("offline");
+  assert.equal(a.chat.draft, original);
+  assert.match(a.chat.messages[0].failure, /额度/);
+  assert.match(a.chat.failures.get("running"), /额度/);
+  assert.equal(a.quotaBlocked, true);
+});
+
+test("unknown result after a disconnect is not resent and an unlisted draft stays reachable", async () => {
+  const a = account();
+  prepare(a, "save me");
+  const calls = [];
+  write = (p) => {
+    calls.push(p.method);
+    a.receive({ id: p.id, result: { turn: { id: "turn" } } });
+  };
+  await a.send();
+  await a.close("offline");
+  assert.match(a.chat.messages[0].failure, /状态未知/);
+  a.ready = true;
+  a.fresh("D:/another");
+  const saved = a.unlistedDrafts[0];
+  assert.ok(saved);
+  a.restoreDraft(saved);
+  assert.equal(a.chat.draft, "save me");
+  assert.deepEqual(calls, ["turn/start"]);
+});
+
+test("first-time B needs browser authorization without starting a thread", async () => {
+  const b = account("b");
+  b.ready = false;
+  native = (cmd) => (cmd === "connect" ? false : undefined);
+  await b.connect();
+  assert.ok(b.needsLogin && !b.ready && !b.busy);
+  assert.match(b.error, /登录/);
+});
+
+test("adding the second login fills an unused B and keeps the active A task running", async () => {
+  const a = account("a");
+  a.busy = true;
+  a.turn = "long";
+  a.email = "a@example.test";
+  const b = account("b");
+  b.ready = false;
+  b.profile.home = "~/.codex-second";
+  let home;
+  native = (cmd, args) => {
+    if (cmd === "home_missing") return true;
+    if (cmd === "sign_in") home = args.home;
+    if (cmd === "connect") return true;
+  };
+  const v = await new BrowserLogin().run("工作账号");
+  assert.equal(home, b.profile.home);
+  assert.equal(v, b);
+  assert.equal(v.profile.name, "工作账号");
+  write = (p) => {
+    if (p.method === "initialized") return;
+    const result = {
+      initialize: {},
+      "account/read": {
+        account: { type: "chatgpt", email: "b@example.test", planType: "plus" },
+      },
+      "thread/list": { data: [] },
+      "account/rateLimits/read": {
+        rateLimits: { primary: { usedPercent: 20 } },
+      },
+    }[p.method];
+    b.receive({ id: p.id, result });
+  };
+  await v.connect();
+  assert.ok(v.ready && a.busy && a.ready);
+  assert.equal(v.email, "b@example.test");
+  assert.equal(v.quota, 80);
+  assert.equal(a.turn, "long");
+});
+
+test("additional accounts never use the label as their home or overwrite a saved B", async () => {
+  const b = account("b");
+  b.ready = false;
+  b.profile.home = "~/.codex-second";
+  native = (cmd) => (cmd === "home_missing" ? false : undefined);
+  const v = await new BrowserLogin().run("../custom");
+  assert.ok(v !== b);
+  assert.equal(v.profile.home, "~/.codex-hub/accounts/" + v.key);
+  assert.equal(b.profile.home, "~/.codex-second");
+});
+
+test("cancelling browser authorization creates no account even on late completion", async () => {
+  const gate = Promise.withResolvers(),
+    started = Promise.withResolvers();
+  let ticket;
+  native = (cmd, args) => {
+    if (cmd === "sign_in") {
+      ticket = args.ticket;
+      started.resolve();
+      return gate.promise;
+    }
+    if (cmd === "cancel_sign_in") {
+      assert.equal(args.ticket, ticket);
+      gate.resolve();
+    }
+  };
+  const flow = new BrowserLogin();
+  const auth = flow.run("new");
+  await started.promise;
+  await flow.cancel();
+  await assert.rejects(auth, /取消/);
+  assert.equal(accounts.size, 0);
+});
+
+test("the same email cannot be connected twice after returning from the browser", async () => {
+  const a = account("a");
+  a.email = "first@example.test";
+  const b = account("b");
+  b.ready = false;
+  write = (p) => {
+    if (p.method !== "initialized")
+      b.receive({
+        id: p.id,
+        result:
+          p.method === "initialize"
+            ? {}
+            : { account: { type: "chatgpt", email: "First@example.test" } },
+      });
+  };
+  await b.connect();
+  assert.equal(b.ready, false);
+  assert.match(b.error, /其他标签/);
+  assert.equal(a.ready, true);
+});
+
+test("import checks native folder identity against all aliases before adding the profile", async () => {
+  const b = account("b");
+  b.profile.home = "~/.codex-second";
+  native = (cmd, args) => {
+    assert.equal(cmd, "check_import");
+    assert.deepEqual(args.existing, ["~/.codex-second"]);
+    throw Error("此目录已有账号标签");
+  };
+  await assert.rejects(
+    importProfile("duplicate", "C:/Users/test/.codex-second"),
+    /已有账号/,
+  );
+  assert.equal(accounts.size, 1);
 });

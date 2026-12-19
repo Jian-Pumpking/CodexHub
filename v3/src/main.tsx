@@ -29,6 +29,8 @@ import {
   Sun,
   X,
   LogOut,
+  LogIn,
+  ExternalLink,
   Plug,
   FileDiff,
   PanelsTopLeft,
@@ -43,6 +45,8 @@ import {
 } from "lucide-react";
 import {
   Account,
+  BrowserLogin,
+  importProfile,
   accounts,
   base,
   changed,
@@ -175,6 +179,13 @@ function App() {
     [panel, show] = useState(true);
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
+  const [login] = useState(() => new BrowserLogin());
+  const [phase, setPhase] = useState<"idle" | "browser" | "cancel" | "import">(
+    "idle",
+  );
+  const [problem, setProblem] = useState("");
+  const [advanced, setAdvanced] = useState(false);
+  const intent = useRef(0);
   const [collapsed, fold] = useState<string[]>([]),
     [jump, setJump] = useState(false);
   const [pages, setPages] = useState({ chat: c, count: 60 });
@@ -223,7 +234,10 @@ function App() {
         !confirm("退出会中断进行中的任务并清除草稿，确定退出？")
       )
         return;
-      await Promise.allSettled([...accounts.values()].map((v) => v.close()));
+      await Promise.allSettled([
+        login.cancel(),
+        ...[...accounts.values()].map((v) => v.close()),
+      ]);
       await win.destroy();
     });
     updates.addEventListener("update", render);
@@ -250,7 +264,7 @@ function App() {
   }, [c, c.draft, a.ready]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      if (e.key === "Escape") dialog("");
+      if (e.key === "Escape") dismiss();
       if (modal || !e.ctrlKey) return;
       if (e.key === "Tab") {
         e.preventDefault();
@@ -284,25 +298,76 @@ function App() {
     a.fresh(dir, true);
     input.current?.focus();
   }
-  function manage(v?: Account) {
-    form(v ? { ...v.profile } : { key: "", name: "", home: "" });
-    dialog("账号设置");
+  const editing = accounts.get(edit.key);
+  const pending = phase !== "idle";
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  function manage(v?: Account, signIn = false) {
+    intent.current++;
+    setProblem("");
+    setAdvanced(false);
+    form(v ? { ...v.profile } : { name: "", home: "", key: "" });
+    dialog(signIn ? "登录账号" : v ? "账号设置" : "添加账号");
   }
-  function apply() {
-    const name = edit.name.trim(),
-      home = edit.home.trim();
-    if (!name || !home) return;
-    if (edit.key) {
-      accounts.get(edit.key)!.profile.name = name;
-    } else {
-      if (all.some((v) => v.profile.home.toLowerCase() === home.toLowerCase()))
-        return alert("该目录已添加");
-      const id = crypto.randomUUID();
-      accounts.set(id, new Account({ key: id, name, home }));
-      select(id);
-    }
-    save();
+  function dismiss() {
+    if (pending) return;
+    intent.current++;
     dialog("");
+  }
+  async function enter(v: Account) {
+    const seq = ++intent.current;
+    select(v.key);
+    dialog("");
+    if (v.ready || v.busy) return;
+    if (!v.needsLogin) await v.connect();
+    if (seq === intent.current && v.needsLogin && accounts.has(v.key))
+      manage(v, true);
+  }
+  async function startLogin() {
+    if (pending || !edit.name.trim() || editing?.busy) return;
+    setProblem("");
+    if (editing?.ready) await editing.close();
+    setPhase("browser");
+    try {
+      const account = await login.run(edit.name, editing);
+      save();
+      select(account.key);
+      dialog("");
+      void account.connect();
+    } catch (e) {
+      setProblem(message(e));
+    } finally {
+      setPhase("idle");
+    }
+  }
+  async function cancelLogin() {
+    if (phase !== "browser") return;
+    setPhase("cancel");
+    try {
+      await login.cancel();
+    } catch {
+      setProblem("取消请求未送达，请等待登录超时。");
+    }
+  }
+  async function apply() {
+    if (pending || !edit.name.trim()) return;
+    if (editing) {
+      editing.profile.name = edit.name.trim();
+      save();
+      dialog("");
+      return;
+    }
+    if (!edit.home) return;
+    setPhase("import");
+    setProblem("");
+    try {
+      const account = await importProfile(edit.name, edit.home);
+      save();
+      void enter(account);
+    } catch (e) {
+      setProblem(message(e));
+    } finally {
+      setPhase("idle");
+    }
   }
   function remove() {
     const v = accounts.get(edit.key)!;
@@ -331,7 +396,7 @@ function App() {
             title={v.profile.name + " · " + status(v)}
             onClick={() => {
               v.unread = false;
-              select(v.key);
+              void enter(v);
             }}
           >
             {letter(v)}
@@ -439,6 +504,24 @@ function App() {
             </button>
           </div>
           <div className="tree">
+            {a.ready &&
+              a.unlistedDrafts.map((draft) => (
+                <button
+                  key={draft.id || draft.dir}
+                  title={draft.dir}
+                  className="thread"
+                  disabled={a.busy}
+                  onClick={() => {
+                    a.restoreDraft(draft);
+                    input.current?.focus();
+                  }}
+                >
+                  <Pencil />
+                  <span>
+                    草稿 · {base(draft.dir)} · {draft.draft.slice(0, 28)}
+                  </span>
+                </button>
+              ))}
             {[...groups].map(([dir, items]) => (
               <div key={dir}>
                 <div className="folder">
@@ -538,6 +621,9 @@ function App() {
         {(a.error || c.sendError) && (
           <div className="error">
             {a.error || c.sendError}
+            {!a.ready && !a.busy && (
+              <button onClick={() => manage(a, true)}>登录账号</button>
+            )}
             <button
               onClick={() => {
                 if (a.error) a.error = "";
@@ -564,7 +650,7 @@ function App() {
               <p>
                 {a.ready
                   ? c.dir || "选择工作目录，开始新的编码会话"
-                  : "选择本机已登录的 Codex 账号，连接后继续工作。"}
+                  : "选择一个账号连接，或添加新的 ChatGPT 账号。"}
               </p>
               {!a.ready ? (
                 <div className="cards">
@@ -575,22 +661,30 @@ function App() {
                       </b>
                       <span>
                         <strong>{v.profile.name}</strong>
-                        <small title={v.profile.home}>{v.profile.home}</small>
+                        <small title={v.profile.home}>
+                          {v.email ||
+                            (v.needsLogin ? "请先登录" : v.profile.home)}
+                        </small>
                       </span>
                       <button
                         disabled={v.busy && !v.ready}
                         onClick={() => {
-                          select(v.key);
-                          if (!v.ready) void v.connect();
+                          void enter(v);
                         }}
                       >
-                        {v.ready ? "进入" : v.busy ? "连接中" : "连接"}
+                        {v.ready
+                          ? "进入"
+                          : v.busy
+                            ? "连接中"
+                            : v.needsLogin
+                              ? "登录"
+                              : "连接 / 登录"}
                       </button>
                     </div>
                   ))}
                   <button onClick={() => manage()}>
                     <Plus />
-                    添加本地账号
+                    添加账号
                   </button>
                 </div>
               ) : (
@@ -828,14 +922,19 @@ function App() {
         <div
           className="shade"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) dialog("");
+            if (e.target === e.currentTarget) dismiss();
           }}
         >
-          <div className="modal">
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={modal}
+          >
             <header>
               <strong>{modal}</strong>
               <div className="grow" />
-              <button onClick={() => dialog("")}>
+              <button aria-label="关闭" disabled={pending} onClick={dismiss}>
                 <X />
               </button>
             </header>
@@ -857,16 +956,13 @@ function App() {
                     <button
                       disabled={v.busy}
                       title={v.ready ? "断开" : "连接"}
-                      onClick={() =>
-                        v.ready ? void v.close() : void v.connect()
-                      }
+                      onClick={() => (v.ready ? void v.close() : void enter(v))}
                     >
                       {v.ready ? <LogOut /> : <Plug />}
                     </button>
                     <button
                       onClick={() => {
-                        select(v.key);
-                        dialog("");
+                        void enter(v);
                       }}
                     >
                       切换
@@ -878,48 +974,200 @@ function App() {
                   添加账号
                 </button>
               </>
+            ) : phase === "browser" || phase === "cancel" ? (
+              <div className="loginWait" role="status">
+                <div className="loginIcon">
+                  <LoaderCircle className="spin" />
+                </div>
+                <h2>
+                  {phase === "cancel" ? "正在取消登录" : "请在浏览器中完成登录"}
+                </h2>
+                <p>
+                  正在为「{edit.name}」等待 ChatGPT 授权。
+                  {editing?.email
+                    ? "请选择 " + editing.email + "。"
+                    : "请确认选择的是要添加的账号。"}
+                  授权成功后工作台会自动连接。
+                </p>
+                <small>
+                  如果浏览器没有打开，请检查默认浏览器，取消后重试。5
+                  分钟后自动超时。
+                </small>
+                {problem && (
+                  <div role="alert" className="error">
+                    {problem}
+                  </div>
+                )}
+                <button disabled={phase === "cancel"} onClick={cancelLogin}>
+                  取消登录
+                </button>
+              </div>
+            ) : modal === "登录账号" && editing ? (
+              <div className="loginForm">
+                <div className="loginSummary">
+                  <b
+                    style={{
+                      background: colors[all.indexOf(editing) % colors.length],
+                    }}
+                  >
+                    {letter(editing)}
+                  </b>
+                  <div>
+                    <strong>{editing.profile.name}</strong>
+                    <small>{editing.email || "等待登录"}</small>
+                  </div>
+                </div>
+                <p>
+                  {editing.email
+                    ? "请使用上方邮箱重新授权。要使用其他账号，请通过「＋」添加。"
+                    : "继续后将打开官方授权页。请确认浏览器选中了正确的 ChatGPT 账号。"}
+                </p>
+                {editing.ready && (
+                  <p>继续会先断开这个标签，其他账号不受影响。</p>
+                )}
+                {editing.profile.home === "~/.codex" && (
+                  <p>主账号与本机默认 Codex 共用登录状态。</p>
+                )}
+                {editing.profile.home === "~/.codex-second" && (
+                  <p>
+                    副账号与经典版的 B
+                    共用登录状态。首次使用会自动创建独立目录。
+                  </p>
+                )}
+                {!editing.profile.home.startsWith("~/") && (
+                  <p>授权将更新导入目录中的登录状态。</p>
+                )}
+                {problem && (
+                  <div role="alert" className="error">
+                    {problem}
+                  </div>
+                )}
+                <button
+                  className="primary signIn"
+                  disabled={editing.busy || pending}
+                  onClick={startLogin}
+                >
+                  <LogIn />
+                  使用 ChatGPT 登录
+                  <ExternalLink />
+                </button>
+                <button
+                  className="linkButton"
+                  disabled={pending || editing.busy || editing.ready}
+                  onClick={() => {
+                    editing.needsLogin = false;
+                    void enter(editing);
+                  }}
+                >
+                  已完成登录，重新连接
+                </button>
+              </div>
             ) : (
-              <>
-                <p>账号名称</p>
+              <div className="loginForm">
+                <label htmlFor="profileName">账号名称</label>
                 <input
+                  id="profileName"
+                  autoFocus
+                  placeholder="例如：工作账号"
                   maxLength={24}
+                  disabled={pending}
                   value={edit.name}
                   onChange={(e) => form({ ...edit, name: e.target.value })}
                 />
-                <p>已登录的 CODEX_HOME 目录</p>
-                <button
-                  disabled={!!edit.key}
-                  onClick={async () => {
-                    const home = await pick();
-                    if (home) form({ ...edit, home });
-                  }}
-                >
-                  <FolderOpen />
-                  {edit.home || "选择本地目录"}
-                </button>
-                <p>仅保存名称和目录。不同账号仍共享 Windows 文件访问权限。</p>
-                <div className="tools">
-                  {edit.key && (
+                {problem && (
+                  <div role="alert" className="error">
+                    {problem}
+                  </div>
+                )}
+                {editing ? (
+                  <>
+                    <p>账号目录</p>
+                    <div className="accountPath">{edit.home}</div>
                     <button
-                      disabled={
-                        accounts.size === 1 || accounts.get(edit.key)?.busy
-                      }
-                      onClick={remove}
+                      disabled={editing.busy || pending}
+                      className="reauth"
+                      onClick={() => manage(editing, true)}
                     >
-                      <Trash2 />
-                      移除
+                      <LogIn />
+                      {editing.email ? "重新登录" : "使用 ChatGPT 登录"}
                     </button>
-                  )}
-                  <div className="grow" />
-                  <button
-                    className="primary"
-                    disabled={!edit.name.trim() || !edit.home}
-                    onClick={apply}
-                  >
-                    保存
-                  </button>
-                </div>
-              </>
+                    <div className="tools">
+                      <button
+                        disabled={accounts.size === 1 || editing.busy}
+                        onClick={remove}
+                      >
+                        <Trash2 />
+                        移除
+                      </button>
+                      <div className="grow" />
+                      <button
+                        className="primary"
+                        disabled={!edit.name.trim()}
+                        onClick={apply}
+                      >
+                        保存
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p>授权后自动连接，已有账号会保持在线。</p>
+                    <button
+                      className="primary signIn"
+                      disabled={pending || !edit.name.trim()}
+                      onClick={startLogin}
+                    >
+                      <LogIn />
+                      使用 ChatGPT 登录
+                      <ExternalLink />
+                    </button>
+                    <div className="loginNote">
+                      <ShieldCheck />
+                      <div>
+                        自动创建独立的登录目录。请只在官方授权页输入密码。各账号共用当前
+                        Windows 用户的文件权限。
+                      </div>
+                    </div>
+                    <button
+                      className="advanced"
+                      disabled={pending}
+                      aria-expanded={advanced}
+                      onClick={() => {
+                        setAdvanced(!advanced);
+                        setProblem("");
+                      }}
+                    >
+                      {advanced ? <ChevronDown /> : <ChevronRight />}高级选项 ·
+                      导入已有登录
+                    </button>
+                    {advanced && (
+                      <>
+                        <button
+                          disabled={pending}
+                          className="accountPath"
+                          onClick={async () => {
+                            const home = await pick();
+                            if (home) {
+                              form({ ...edit, home });
+                              setProblem("");
+                            }
+                          }}
+                        >
+                          <FolderOpen />
+                          {edit.home || "选择已登录的 CODEX_HOME 目录"}
+                        </button>
+                        <button
+                          className="linkButton"
+                          disabled={pending || !edit.home || !edit.name.trim()}
+                          onClick={apply}
+                        >
+                          导入并连接
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
             )}
           </div>
         </div>

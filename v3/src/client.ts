@@ -69,6 +69,7 @@ export class Account {
   error = "";
   status = "离线";
   ready = false;
+  needsLogin = false;
   busy = false;
   doing = "";
   turn = "";
@@ -96,6 +97,20 @@ export class Account {
   approvalError = "";
   chat = new Conversation("");
   cache = new Map<string, Conversation>([["new:", this.chat]]);
+  get unlistedDrafts() {
+    const listed = new Set(this.list.map((t) => t.id));
+    return [...this.cache.values()].filter(
+      (c) =>
+        c !== this.chat && c.dir && c.draft && (!c.id || !listed.has(c.id)),
+    );
+  }
+  restoreDraft(c: Conversation) {
+    if (!this.ready || this.busy || !this.unlistedDrafts.includes(c)) return;
+    c.writable = c.attached = false;
+    this.chat = c;
+    this.error = "";
+    changed();
+  }
   get hasUnassignedDraft() {
     const initial = this.cache.get("new:");
     return initial !== this.chat && !!initial?.draft;
@@ -133,6 +148,13 @@ export class Account {
     }
   }
   close(reason = "") {
+    const epoch = this.epoch;
+    if (this.submitted) {
+      const failure = this.turnError
+        ? explain(this.turnError).message
+        : "连接中断，任务状态未知。请先检查历史，避免重复发送。";
+      this.markFailed(failure, this.turn);
+    }
     this.epoch = "";
     this.ready = false;
     this.busy = false;
@@ -152,32 +174,48 @@ export class Account {
     for (const call of this.calls.values()) call.reject(Error("已断开"));
     this.calls.clear();
     changed();
-    return invoke("disconnect", { key: this.key });
+    return invoke("disconnect", { key: this.key, epoch });
   }
   async connect() {
     if (this.busy || this.ready) return;
     this.busy = true;
     this.error = "";
+    this.needsLogin = false;
     this.status = "连接中";
     changed();
     const epoch = (this.epoch = crypto.randomUUID());
     try {
       await listening;
-      await invoke("connect", {
+      const available = await invoke<boolean>("connect", {
         key: this.key,
         home: this.profile.home,
         epoch,
       });
+      if (this.epoch !== epoch) return;
+      if (available === false) {
+        this.needsLogin = true;
+        throw Error("尚未设置此账号，请使用 ChatGPT 登录。");
+      }
       await this.rpc("initialize", {
-        clientInfo: { name: "codex_hub", title: "Codex Hub", version: "3.0.0" },
+        clientInfo: {
+          name: "codex_hub",
+          title: "Codex Hub",
+          version: "3.0.0-alpha.5",
+        },
       });
       await this.write({ method: "initialized", params: {} });
       const { account } = await this.rpc("account/read", {
         refreshToken: false,
       });
-      if (!account?.email || account.type !== "chatgpt")
-        throw Error("请先通过 Codex CLI 登录该目录的 ChatGPT 账号");
-      if (this.email && this.email !== account.email)
+      if (this.epoch !== epoch) return;
+      if (!account?.email || account.type !== "chatgpt") {
+        this.needsLogin = true;
+        throw Error("此目录还没有可用的 ChatGPT 登录，请先登录。");
+      }
+      if (
+        this.email &&
+        this.email.toLowerCase() !== account.email.toLowerCase()
+      )
         throw Error("登录身份已变化，请重新启动工作台，避免混用会话");
       if (
         [...accounts.values()].some(
@@ -197,7 +235,11 @@ export class Account {
       void this.refresh();
       await check;
     } catch (e) {
-      if (this.epoch === epoch) await this.close(explain(e).message);
+      if (this.epoch === epoch) {
+        const failure = explain(e);
+        if (failure.message.includes("登录已失效")) this.needsLogin = true;
+        await this.close(failure.message);
+      }
     }
   }
   async refreshQuota() {
@@ -216,8 +258,11 @@ export class Account {
         r.ordinaryUsageAllowed,
         this.usage.revision === revision,
       );
-    } catch {
-      if (this.epoch === epoch) this.quotaError = "额度读取失败，请刷新额度。";
+    } catch (error) {
+      if (this.epoch === epoch) {
+        if (explain(error).quota) this.usage.exhaust();
+        else this.quotaError = "额度读取失败，请刷新额度。";
+      }
     } finally {
       if (this.epoch === epoch) {
         this.quotaChecking = false;
@@ -375,6 +420,12 @@ export class Account {
           (method === "thread/fork" && id === c.id)
         )
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
+        // A quota update may arrive while creating a thread. Leave the editor
+        // in the original draft slot until it is safe to start a turn.
+        if (this.sendBlocked)
+          throw Error(
+            this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
+          );
         if (!c.id) {
           this.cache.delete("new:" + normalize(c.dir));
           c.name = text.trim().slice(0, 52);
@@ -421,7 +472,8 @@ export class Account {
         pending &&
         !this.turn &&
         this.chat === c &&
-        (this.busy || !this.ready)
+        this.busy &&
+        this.epoch === epoch
       ) {
         c.messages = c.messages.filter((m) => m !== pending);
         c.draft = text;
@@ -441,17 +493,23 @@ export class Account {
       changed();
     }
   }
-  private finish(turn: Packet) {
+  private markFailed(message: string, turnId?: string) {
     const c = this.chat,
       sent = this.submitted;
+    if (!sent) {
+      c.sendError = message;
+      return;
+    }
+    sent.failure = message;
+    if (turnId) c.failures.set(turnId, message);
+    if (!c.draft) c.draft = sent.text;
+  }
+  private finish(turn: Packet) {
+    const c = this.chat;
     if (turn.status === "failed") {
       const failure = explain(this.turnError ?? turn.error);
       if (failure.quota) this.usage.exhaust();
-      if (sent) {
-        sent.failure = failure.message;
-        if (turn.id) c.failures.set(turn.id, failure.message);
-        if (!c.draft) c.draft = sent.text;
-      } else c.sendError = failure.message;
+      this.markFailed(failure.message, turn.id);
     }
     if (turn.status === "interrupted") this.error = "已停止";
     for (const m of c.messages) m.streaming = false;
@@ -621,5 +679,66 @@ export class Account {
         return;
     }
     changed();
+  }
+}
+
+export async function importProfile(name: string, home: string) {
+  if (!home || !name.trim()) throw Error("请填写账号名称并选择目录。");
+  await invoke("check_import", {
+    home,
+    existing: [...accounts.values()].map((a) => a.profile.home),
+  });
+  const key = crypto.randomUUID();
+  const account = new Account({ key, home, name: name.trim() });
+  accounts.set(key, account);
+  return account;
+}
+
+// Keep the preconfigured B slot when it has never been set up. Subsequent
+// accounts use generated IDs, never display names, as directory components.
+async function newProfile(name: string): Promise<Profile> {
+  const b = accounts.get("b");
+  if (
+    b &&
+    b.profile.home === "~/.codex-second" &&
+    !b.email &&
+    !b.ready &&
+    !b.busy &&
+    (await invoke<boolean>("home_missing", { home: b.profile.home }))
+  ) {
+    return { ...b.profile, name };
+  }
+  const key = crypto.randomUUID();
+  return { key, name, home: "~/.codex-hub/accounts/" + key };
+}
+
+export class BrowserLogin {
+  private ticket = "";
+  private cancelling = false;
+  async cancel() {
+    if (!this.ticket) return;
+    this.cancelling = true;
+    await invoke("cancel_sign_in", { ticket: this.ticket });
+  }
+  async run(label: string, target?: Account) {
+    if (!label.trim()) throw Error("请输入账号名称。");
+    if (this.ticket) throw Error("请先完成当前登录。");
+    this.ticket = crypto.randomUUID();
+    this.cancelling = false;
+    try {
+      const profile = target?.profile ?? (await newProfile(label.trim()));
+      const current = accounts.get(profile.key);
+      if (current?.busy || current?.ready)
+        throw Error("请先断开该账号，再重新登录。");
+      if (this.cancelling) throw Error("已取消登录");
+      await invoke("sign_in", { ticket: this.ticket, home: profile.home });
+      if (this.cancelling) throw Error("已取消登录");
+      const account = current ?? new Account(profile);
+      if (!current) accounts.set(profile.key, account);
+      if (!target) account.profile.name = profile.name;
+      return account;
+    } finally {
+      this.ticket = "";
+    }
   }
 }
