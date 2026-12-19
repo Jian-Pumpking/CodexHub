@@ -643,7 +643,10 @@ test("adding the second login fills an unused B and keeps the active A task runn
   let home;
   native = (cmd, args) => {
     if (cmd === "home_missing") return true;
-    if (cmd === "sign_in") home = args.home;
+    if (cmd === "sign_in") {
+      home = args.home;
+      return "b@example.test";
+    }
     if (cmd === "connect") return true;
   };
   const v = await new BrowserLogin().run("工作账号");
@@ -675,7 +678,7 @@ test("additional accounts never use the label as their home or overwrite a saved
   const b = account("b");
   b.ready = false;
   b.profile.home = "~/.codex-second";
-  native = (cmd) => (cmd === "home_missing" ? false : undefined);
+  native = (cmd) => (cmd === "home_missing" ? false : "new@example.test");
   const v = await new BrowserLogin().run("../custom");
   assert.ok(v !== b);
   assert.equal(v.profile.home, "~/.codex-hub/accounts/" + v.key);
@@ -739,4 +742,246 @@ test("import checks native folder identity against all aliases before adding the
     /已有账号/,
   );
   assert.equal(accounts.size, 1);
+});
+
+test("cancel and retry keeps B even after the login service creates its folder", async () => {
+  const b = account("b");
+  b.ready = false;
+  b.profile.home = "~/.codex-second";
+  const homes = [];
+  native = (cmd, args) => {
+    if (cmd === "home_missing") return homes.length === 0;
+    assert.equal(cmd, "sign_in");
+    homes.push(args.home);
+    if (homes.length === 1) throw Error("已取消登录");
+    return "b@example.test";
+  };
+  const flow = new BrowserLogin();
+  await assert.rejects(flow.run("初次尝试"), /取消/);
+  assert.equal(b.profile.name, "b");
+  assert.equal(await flow.run("重试后名称"), b);
+  assert.equal(b.profile.name, "重试后名称");
+  assert.deepEqual(homes, ["~/.codex-second", "~/.codex-second"]);
+  assert.equal(accounts.size, 1);
+});
+
+test("wrong browser account cannot create a duplicate tab and the next try uses the same home", async () => {
+  const a = account("a");
+  a.email = "a@example.test";
+  a.chat.draft = "stay";
+  const flow = new BrowserLogin(),
+    homes = [];
+  native = (cmd, args) => {
+    assert.equal(cmd, "sign_in");
+    homes.push(args.home);
+    return homes.length === 1 ? "A@example.test" : "other@example.test";
+  };
+  await assert.rejects(flow.run("work"), /其他标签/);
+  assert.equal(accounts.size, 1);
+  assert.equal(flow.active, false);
+  const b = await flow.run("work");
+  assert.equal(homes[0], homes[1]);
+  assert.equal(b.email, "other@example.test");
+  assert.equal(accounts.size, 2);
+  assert.ok(a.ready);
+  assert.equal(a.chat.draft, "stay");
+});
+
+test("a different identity during reauthorization keeps the original account offline", async () => {
+  const a = account("a");
+  a.ready = false;
+  a.email = "old@example.test";
+  a.chat.draft = "old text";
+  native = () => "other@example.test";
+  await assert.rejects(new BrowserLogin().run("a", a), /原账号/);
+  assert.equal(a.email, "old@example.test");
+  assert.equal(a.ready, false);
+  assert.equal(a.chat.draft, "old text");
+});
+
+test("the connected account must match the email verified just after browser login", async () => {
+  native = (cmd) => (cmd === "sign_in" ? "authorized@example.test" : true);
+  const a = await new BrowserLogin().run("new");
+  const methods = [];
+  write = (p) => {
+    methods.push(p.method);
+    if (p.method !== "initialized")
+      a.receive({
+        id: p.id,
+        result: { account: { type: "chatgpt", email: "changed@example.test" } },
+      });
+  };
+  await a.connect();
+  assert.equal(a.ready, false);
+  assert.equal(a.needsLogin, true);
+  assert.equal(a.email, "authorized@example.test");
+  assert.deepEqual(methods, ["initialize", "initialized", "account/read"]);
+});
+
+test("quota details show actual periods and an independent personal cap", () => {
+  const a = account();
+  a.usage.update({
+    primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 80 },
+    secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 110 },
+    individualLimit: { limit: "limited", remainingPercent: 32, resetsAt: 140 },
+  });
+  assert.deepEqual(a.usage.details, [
+    { label: "5 小时", remaining: 85, resetsAt: 80 },
+    { label: "每周", remaining: 60, resetsAt: 110 },
+    { label: "个人限额", remaining: 32, resetsAt: 140 },
+  ]);
+  assert.equal(a.quota, 32);
+  a.usage.update({
+    primary: { usedPercent: 10 },
+    individualLimit: { limit: "unlimited", remainingPercent: 0 },
+  });
+  assert.deepEqual(
+    a.usage.details.map((v) => v.label),
+    ["主要限额"],
+  );
+  assert.equal(a.quota, 90);
+});
+
+test("quota recovery checks each connected account once at its own latest deadline", async () => {
+  const a = account("a"),
+    b = account("b"),
+    offline = account("c");
+  offline.ready = false;
+  for (const v of accounts.values())
+    v.usage.update({
+      primary: { usedPercent: 100, resetsAt: 10 },
+      secondary: { usedPercent: 100, resetsAt: 20 },
+    });
+  a.busy = true;
+  a.turn = "keep-running";
+  const calls = [];
+  write = (p, key) => {
+    assert.equal(p.method, "account/rateLimits/read");
+    calls.push(key);
+    accounts
+      .get(key)
+      .receive({
+        id: p.id,
+        result: {
+          rateLimits: {
+            primary: { usedPercent: key === "b" ? 20 : 100, resetsAt: 20 },
+          },
+        },
+      });
+  };
+  const tick = (now) =>
+    Promise.all([...accounts.values()].map((v) => v.checkQuotaReset(now)));
+  await tick(21000);
+  assert.deepEqual(calls, []);
+  await tick(22000);
+  await tick(60000);
+  assert.deepEqual(calls, ["a", "b"]);
+  assert.ok(a.quotaBlocked && !b.quotaBlocked && offline.quotaBlocked);
+  assert.equal(a.turn, "keep-running");
+});
+
+test("drafting during generation never auto-sends or overwrites the next question", async () => {
+  for (const end of ["completed", "failed", "interrupted", "disconnect"]) {
+    const a = account(end);
+    prepare(a, "first");
+    const calls = [];
+    write = (p) => {
+      calls.push(p.method);
+      a.receive({
+        id: p.id,
+        result:
+          p.method === "turn/start" ? { turn: { id: "r" } } : { data: [] },
+      });
+    };
+    const pending = a.send();
+    assert.ok(!a.canCompose);
+    await pending;
+    assert.ok(a.canCompose);
+    a.chat.draft = "  next question\n";
+    await a.send();
+    if (end === "disconnect") await a.close();
+    else notify(a, "turn/completed", { turn: { id: "r", status: end } });
+    assert.equal(a.chat.draft, "  next question\n");
+    assert.equal(a.chat.messages[0].text, "first");
+    if (end === "failed" || end === "disconnect")
+      assert.ok(a.chat.messages[0].failure);
+    assert.equal(calls.filter((m) => m === "turn/start").length, 1);
+  }
+});
+
+test("a final result in turn/start does not leave the composer busy", async () => {
+  const a = account();
+  prepare(a);
+  write = (p) =>
+    a.receive({
+      id: p.id,
+      result:
+        p.method === "turn/start"
+          ? { turn: { id: "r", status: "completed" } }
+          : { data: [] },
+    });
+  await a.send();
+  assert.ok(a.canCompose && !a.busy && !a.turn);
+});
+
+test("a stale turn completion during thread resume does not unlock the composer", async () => {
+  const a = account();
+  prepare(a, "resume");
+  a.chat.attached = false;
+  a.chat.owned = true;
+  write = (p) => {
+    if (p.method === "thread/resume") {
+      notify(a, "turn/completed", { turn: { id: "old", status: "completed" } });
+      assert.equal(a.busy, true);
+      a.receive({
+        id: p.id,
+        result: {
+          thread: { id: "thread" },
+          cwd: "D:/src",
+          sandbox: { type: "readOnly" },
+          approvalPolicy: "on-request",
+          approvalsReviewer: "user",
+        },
+      });
+    } else a.receive({ id: p.id, result: { turn: { id: "new" } } });
+  };
+  await a.send();
+  assert.equal(a.turn, "new");
+  assert.equal(a.busy, true);
+});
+
+test("history can confirm that a task with unknown state finished successfully", async () => {
+  const a = account();
+  prepare(a, "first");
+  write = (p) => a.receive({ id: p.id, result: { turn: { id: "r" } } });
+  await a.send();
+  await a.close();
+  a.ready = true;
+  a.epoch = "new";
+  write = (p) =>
+    a.receive({
+      id: p.id,
+      result: {
+        thread: {
+          id: "thread",
+          cwd: "D:/src",
+          turns: [
+            {
+              id: "r",
+              status: "completed",
+              items: [
+                {
+                  type: "userMessage",
+                  content: [{ type: "text", text: "first" }],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+  await a.open({ id: "thread" });
+  assert.equal(a.chat.messages[0].failure, undefined);
+  assert.ok(!a.chat.failures.has("r"));
+  assert.equal(a.chat.draft, "first");
 });

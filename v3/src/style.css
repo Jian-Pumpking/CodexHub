@@ -783,3 +783,111 @@ button.linkButton,
 .loginSummary div {
   min-width: 0;
 }
+.quota .quotaOpen {
+  flex: 1;
+  gap: 7px;
+  margin: 0;
+  padding-left: 0;
+  justify-content: start;
+}
+.quotaOpen progress {
+  flex: 1;
+  min-width: 20px;
+}
+.accountOverview {
+  width: min(550px, 92vw);
+  max-height: 90vh;
+  padding-bottom: 16px;
+}
+.accountBlock {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+}
+.accountBlock.current {
+  border-color: var(--accent);
+}
+.accountBlock .card {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+.accountBlock .card b {
+  margin-right: 5px;
+}
+.accountBlock .card button {
+  flex-shrink: 0;
+}
+.quotaDetails {
+  margin-top: 12px;
+  padding: 7px 12px 12px;
+  background: var(--side);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.quotaSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+}
+.quotaSummary button {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 5px;
+  gap: 5px;
+}
+.quotaSummary svg {
+  width: 13px;
+  height: 13px;
+}
+.quotaRow {
+  display: grid;
+  grid-template-columns: 68px 1fr 44px 136px;
+  gap: 8px;
+  margin-top: 7px;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.quotaRow progress {
+  width: 100%;
+}
+progress {
+  appearance: none;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+}
+progress::-webkit-progress-bar {
+  background: var(--line);
+}
+progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 6px;
+}
+.quotaRow small,
+.quotaRow strong {
+  text-align: right;
+  margin: 0;
+}
+.depleted strong,
+.quotaHelp {
+  color: #a14624;
+}
+.dark .depleted strong,
+.dark .quotaHelp {
+  color: #ffbf94;
+}
+.quotaHelp {
+  margin-top: 8px;
+}
+.reconnect {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 13px;
+}

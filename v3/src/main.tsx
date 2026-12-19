@@ -133,6 +133,78 @@ const Bubble = memo(function Bubble(
   );
 });
 
+function resetTime(seconds?: number) {
+  if (!seconds || !Number.isFinite(seconds)) return "";
+  return new Date(seconds * 1000).toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function QuotaDetails({ account: v }: { account: Account }) {
+  const known = v.quota !== undefined;
+  return (
+    <div className="quotaDetails">
+      <div className="quotaSummary">
+        <span>
+          {v.plan || "ChatGPT"} ·{" "}
+          {known
+            ? "剩余 " + v.quota + "%"
+            : v.quotaChecking
+              ? "正在查询额度"
+              : "暂无额度数据"}
+        </span>
+        <button
+          title={"刷新" + v.profile.name + "的额度"}
+          disabled={v.quotaChecking}
+          onClick={() => void v.refreshQuota()}
+        >
+          <RefreshCw className={v.quotaChecking ? "spin" : ""} />
+          刷新额度
+        </button>
+      </div>
+      {v.usage.details.map((w, i) => (
+        <div
+          key={i}
+          className={"quotaRow" + (w.remaining === 0 ? " depleted" : "")}
+        >
+          <span>{w.label}</span>
+          <progress
+            aria-label={w.label + "剩余额度"}
+            value={w.remaining}
+            max={100}
+          />
+          <strong>{w.remaining}%</strong>
+          <small>
+            {w.resetsAt ? resetTime(w.resetsAt) + " 重置" : "未提供重置时间"}
+          </small>
+        </div>
+      ))}
+      {(v.quotaBlocked || v.quotaError) && (
+        <small role="status" className="quotaHelp">
+          {v.quotaBlocked ? "暂不可发送新任务。" : ""}
+          {v.quotaError}
+        </small>
+      )}
+    </div>
+  );
+}
+
+function watchQuotaResets() {
+  const check = () => {
+    const now = Date.now();
+    for (const account of accounts.values()) void account.checkQuotaReset(now);
+  };
+  const timer = window.setInterval(check, 15000);
+  window.addEventListener("focus", check);
+  return () => {
+    window.clearInterval(timer);
+    window.removeEventListener("focus", check);
+  };
+}
+
 // Leave both Codex processes alive. Only idle UI resources may be released.
 function watchIdle() {
   let idle = false,
@@ -180,9 +252,9 @@ function App() {
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
   const [login] = useState(() => new BrowserLogin());
-  const [phase, setPhase] = useState<"idle" | "browser" | "cancel" | "import">(
-    "idle",
-  );
+  const [phase, setPhase] = useState<
+    "idle" | "browser" | "cancel" | "import" | "disconnect"
+  >("idle");
   const [problem, setProblem] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const intent = useRef(0);
@@ -217,21 +289,16 @@ function App() {
       log.current.scrollTop = log.current.scrollHeight - scrollAnchor.current;
     scrollAnchor.current = null;
   }, [pages]);
-  useEffect(() => {
-    if (!a.ready || !a.quotaBlocked || !a.usage.resetAt) return;
-    const delay = a.usage.resetAt * 1000 - Date.now();
-    if (delay <= 0 || delay > 2147400000) return;
-    const handle = window.setTimeout(() => void a.refreshQuota(), delay + 2000);
-    return () => window.clearTimeout(handle);
-  }, [a, a.ready, a.quotaBlocked, a.usage.resetAt]);
+  useEffect(watchQuotaResets, []);
   useEffect(() => {
     const render = () => update((n) => n + 1);
     const win = getCurrentWindow();
     const unlisten = win.onCloseRequested(async (e) => {
       e.preventDefault();
       if (
-        [...accounts.values()].some((v) => v.busy || v.dirty) &&
-        !confirm("退出会中断进行中的任务并清除草稿，确定退出？")
+        (login.active ||
+          [...accounts.values()].some((v) => v.busy || v.dirty)) &&
+        !confirm("退出会中断登录或任务，并清除草稿，确定退出？")
       )
         return;
       await Promise.allSettled([
@@ -268,6 +335,7 @@ function App() {
       if (modal || !e.ctrlKey) return;
       if (e.key === "Tab") {
         e.preventDefault();
+        intent.current++;
         select(all[(all.indexOf(a) + 1) % all.length].key);
       }
       if (e.key === "o" && a.ready) {
@@ -301,8 +369,13 @@ function App() {
   const editing = accounts.get(edit.key);
   const pending = phase !== "idle";
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  function overview() {
+    intent.current++;
+    dialog("账号管理");
+  }
   function manage(v?: Account, signIn = false) {
     intent.current++;
+    login.reset();
     setProblem("");
     setAdvanced(false);
     form(v ? { ...v.profile } : { name: "", home: "", key: "" });
@@ -325,9 +398,12 @@ function App() {
   async function startLogin() {
     if (pending || !edit.name.trim() || editing?.busy) return;
     setProblem("");
-    if (editing?.ready) await editing.close();
-    setPhase("browser");
     try {
+      if (editing?.ready) {
+        setPhase("disconnect");
+        await editing.close();
+      }
+      setPhase("browser");
       const account = await login.run(edit.name, editing);
       save();
       select(account.key);
@@ -386,14 +462,21 @@ function App() {
       : v.doing || (v.ready && v.quotaBlocked ? "额度已用完" : v.status);
   return (
     <main className={dark ? "dark" : ""}>
-      <nav>
+      <nav inert={!!modal}>
         <Logo />
         {all.map((v, i) => (
           <button
             key={v.key}
             className={"avatar " + (a === v ? "picked" : "")}
             style={{ background: colors[i % colors.length] }}
-            title={v.profile.name + " · " + status(v)}
+            title={
+              v.profile.name +
+              " · " +
+              status(v) +
+              (v.ready && v.quota !== undefined
+                ? " · 剩余 " + v.quota + "%"
+                : "")
+            }
             onClick={() => {
               v.unread = false;
               void enter(v);
@@ -402,7 +485,7 @@ function App() {
             {letter(v)}
             <i
               className={
-                v.approval.length
+                v.approval.length || (v.ready && v.quotaBlocked)
                   ? "warn"
                   : v.busy
                     ? "busy"
@@ -427,13 +510,13 @@ function App() {
         >
           {dark ? <Sun /> : <Moon />}
         </button>
-        <button title="账号管理" onClick={() => dialog("账号管理")}>
+        <button title="账号管理" onClick={overview}>
           <CircleUserRound />
         </button>
       </nav>
       {panel && (
-        <aside>
-          <button className="identity" onClick={() => dialog("账号管理")}>
+        <aside inert={!!modal}>
+          <button className="identity" onClick={overview}>
             <span>
               <strong>{a.profile.name}</strong>
               <small>{a.email || status(a)}</small>
@@ -442,13 +525,21 @@ function App() {
           </button>
           {a.ready && (
             <div className="quota">
-              <span>{a.plan || "ChatGPT"}</span>
-              {a.quota !== undefined && (
-                <>
-                  <progress max="100" value={a.quota} />
-                  剩余 {a.quota}%
-                </>
-              )}
+              <button
+                className="quotaOpen"
+                onClick={overview}
+                title="查看所有账号的额度与重置时间"
+              >
+                <span>{a.plan || "ChatGPT"}</span>
+                {a.quota !== undefined ? (
+                  <>
+                    <progress max="100" value={a.quota} />
+                    剩余 {a.quota}%
+                  </>
+                ) : (
+                  "额度详情"
+                )}
+              </button>
               <button
                 title="刷新额度"
                 aria-label="刷新额度"
@@ -598,7 +689,7 @@ function App() {
           </button>
         </aside>
       )}
-      <div className="workspace">
+      <div className="workspace" inert={!!modal}>
         <header>
           <button title="侧栏" onClick={() => show(!panel)}>
             <PanelLeft />
@@ -613,7 +704,7 @@ function App() {
               查看改动
             </button>
           )}
-          <button onClick={() => dialog("账号管理")}>
+          <button onClick={overview}>
             <i className={a.ready ? "online" : ""} />
             {a.profile.name} · {status(a)}
           </button>
@@ -622,7 +713,9 @@ function App() {
           <div className="error">
             {a.error || c.sendError}
             {!a.ready && !a.busy && (
-              <button onClick={() => manage(a, true)}>登录账号</button>
+              <button onClick={() => void enter(a)}>
+                {a.needsLogin ? "登录账号" : "重新连接"}
+              </button>
             )}
             <button
               onClick={() => {
@@ -750,6 +843,20 @@ function App() {
             </div>
           )}
         </div>
+        {!a.ready &&
+          !a.busy &&
+          !a.error &&
+          !c.sendError &&
+          c.messages.length > 0 && (
+            <footer className="reconnect">
+              <span>
+                当前账号已断开{c.draft ? "，草稿已保留在本次窗口中" : ""}
+              </span>
+              <button className="primary" onClick={() => void enter(a)}>
+                {a.needsLogin ? "登录账号" : "重新连接"}
+              </button>
+            </footer>
+          )}
         {a.ready && (
           <footer>
             {jump && (
@@ -772,13 +879,7 @@ function App() {
                   {a.quotaBlocked &&
                   a.usage.resetAt &&
                   a.usage.resetAt * 1000 > Date.now()
-                    ? " 预计恢复时间 " +
-                      new Date(a.usage.resetAt * 1000).toLocaleString("zh-CN", {
-                        month: "numeric",
-                        day: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })
+                    ? " 预计恢复时间 " + resetTime(a.usage.resetAt)
                     : ""}
                   {a.quotaBlocked && a.quotaError ? " " + a.quotaError : ""}
                 </span>
@@ -841,14 +942,19 @@ function App() {
               <textarea
                 ref={input}
                 value={c.draft}
-                readOnly={a.busy}
-                placeholder="描述任务，或提出问题…"
+                readOnly={!a.canCompose}
+                placeholder={
+                  a.turn
+                    ? "可以先写下一条提问，任务结束后手动发送…"
+                    : "描述任务，或提出问题…"
+                }
                 onChange={(e) => {
                   c.draft = e.target.value;
                   changed();
                 }}
                 onKeyDown={(e) => {
                   if (
+                    !a.busy &&
                     e.key === "Enter" &&
                     !e.shiftKey &&
                     !e.nativeEvent.isComposing &&
@@ -911,9 +1017,11 @@ function App() {
               </div>
             </div>
             <small>
-              {c.id && !c.owned
-                ? "首次发送会创建会话副本，仍使用原项目目录"
-                : "Enter 发送 · Shift + Enter 换行"}
+              {a.turn
+                ? "当前任务进行中 · 草稿不会自动发送"
+                : c.id && !c.owned
+                  ? "首次发送会创建会话副本，仍使用原项目目录"
+                  : "Enter 发送 · Shift + Enter 换行"}
             </small>
           </footer>
         )}
@@ -926,7 +1034,7 @@ function App() {
           }}
         >
           <div
-            className="modal"
+            className={modal === "账号管理" ? "modal accountOverview" : "modal"}
             role="dialog"
             aria-modal="true"
             aria-label={modal}
@@ -942,32 +1050,43 @@ function App() {
               <pre>{c.diff}</pre>
             ) : modal === "账号管理" ? (
               <>
-                {all.map((v) => (
-                  <div className="card" key={v.key}>
-                    <span>
-                      <strong>
-                        {v.profile.name} · {status(v)}
-                      </strong>
-                      <small>{v.email || v.profile.home}</small>
-                    </span>
-                    <button title="编辑" onClick={() => manage(v)}>
-                      <Pencil />
-                    </button>
-                    <button
-                      disabled={v.busy}
-                      title={v.ready ? "断开" : "连接"}
-                      onClick={() => (v.ready ? void v.close() : void enter(v))}
-                    >
-                      {v.ready ? <LogOut /> : <Plug />}
-                    </button>
-                    <button
-                      onClick={() => {
-                        void enter(v);
-                      }}
-                    >
-                      切换
-                    </button>
-                  </div>
+                {all.map((v, i) => (
+                  <section
+                    className={"accountBlock" + (v === a ? " current" : "")}
+                    key={v.key}
+                  >
+                    <div className="card">
+                      <b style={{ background: colors[i % colors.length] }}>
+                        {letter(v)}
+                      </b>
+                      <span title={v.email || v.profile.home}>
+                        <strong>
+                          {v.profile.name} · {status(v)}
+                        </strong>
+                        <small>{v.email || v.profile.home}</small>
+                      </span>
+                      <button title="编辑" onClick={() => manage(v)}>
+                        <Pencil />
+                      </button>
+                      <button
+                        disabled={v.busy}
+                        title={v.ready ? "断开" : "连接"}
+                        onClick={() =>
+                          v.ready ? void v.close() : void enter(v)
+                        }
+                      >
+                        {v.ready ? <LogOut /> : <Plug />}
+                      </button>
+                      <button
+                        onClick={() => {
+                          void enter(v);
+                        }}
+                      >
+                        {v === a && v.ready ? "返回" : "切换"}
+                      </button>
+                    </div>
+                    {v.ready && <QuotaDetails account={v} />}
+                  </section>
                 ))}
                 <button onClick={() => manage()}>
                   <Plus />
@@ -1019,9 +1138,14 @@ function App() {
                 </div>
                 <p>
                   {editing.email
-                    ? "请使用上方邮箱重新授权。要使用其他账号，请通过「＋」添加。"
+                    ? "登录会更新此目录的登录状态，请使用上方邮箱。要使用其他账号，请通过「＋」添加。"
                     : "继续后将打开官方授权页。请确认浏览器选中了正确的 ChatGPT 账号。"}
                 </p>
+                {editing.needsLogin && editing.identityConflict && !problem && (
+                  <div role="alert" className="error">
+                    {editing.error}
+                  </div>
+                )}
                 {editing.ready && (
                   <p>继续会先断开这个标签，其他账号不受影响。</p>
                 )}

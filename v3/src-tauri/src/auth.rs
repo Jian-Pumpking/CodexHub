@@ -17,6 +17,35 @@ pub struct Pending {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+impl crate::Registry {
+    fn cancel_login(&mut self, ticket: String) {
+        if let Some(login) = self.login.as_mut() {
+            if login.ticket == ticket {
+                if let Some(sender) = login.cancel.take() {
+                    let _ = sender.send(());
+                }
+            }
+        } else {
+            // A synchronous cancel may arrive before Tauri polls sign_in.
+            self.cancelled_ticket = Some(ticket);
+        }
+    }
+
+    fn begin_login(&mut self, pending: Pending) -> Result<(), String> {
+        if self.cancelled_ticket.take().as_ref() == Some(&pending.ticket) {
+            return Err("已取消登录".into());
+        }
+        if self.login.is_some() {
+            return Err("另一个账号正在登录，请先完成或取消。".into());
+        }
+        if self.in_use(&pending.home) {
+            return Err("该账号目录正在使用，请先断开对应标签。".into());
+        }
+        self.login = Some(pending);
+        Ok(())
+    }
+}
+
 fn managed(home: &str) -> bool {
     matches!(home, "~/.codex" | "~/.codex-second")
         || home
@@ -150,6 +179,16 @@ async fn reply(output: &mut Lines<impl AsyncBufRead + Unpin>, id: u32) -> Result
     }
 }
 
+fn verified_email(result: &Value) -> Result<String, String> {
+    let account = &result["account"];
+    account["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && account["type"] == "chatgpt")
+        .map(str::to_owned)
+        .ok_or_else(|| "授权后未能确认 ChatGPT 邮箱，请重新登录。".into())
+}
+
 // Only this short-lived app-server handles OAuth. Login URLs and credentials
 // never cross the Tauri event bus or enter the profile store.
 async fn authorize(
@@ -158,7 +197,7 @@ async fn authorize(
     output: &mut Lines<impl AsyncBufRead + Unpin>,
     cancel: &mut oneshot::Receiver<()>,
     open: impl FnOnce(&tauri::Url) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let start = async {
         send(input,json!({"id":0,"method":"initialize","params":{"clientInfo":{"name":"codex_hub","title":"Codex Hub","version":env!("CARGO_PKG_VERSION")}}})).await?;
         let init = reply(output, 0).await?;
@@ -196,11 +235,18 @@ async fn authorize(
             if event["method"] != "account/login/completed" || event["params"]["loginId"] != id {
                 continue;
             }
-            return if event["params"]["success"] == true {
-                Ok(())
-            } else {
-                Err("授权未完成，请重新登录。".to_owned())
-            };
+            if event["params"]["success"] != true {
+                return Err("授权未完成，请重新登录。".to_owned());
+            }
+            send(
+                input,
+                json!({"id":3,"method":"account/read","params":{"refreshToken":false}}),
+            )
+            .await?;
+            let result = timeout(Duration::from_secs(15), reply(output, 3))
+                .await
+                .map_err(|_| "授权后确认邮箱超时，请重试。")??;
+            return verified_email(&result);
         }
     };
     let reason = tokio::select! {
@@ -224,22 +270,15 @@ async fn authorize(
 
 #[tauri::command]
 pub fn cancel_sign_in(pool: State<Pool>, ticket: String) {
-    if let Some(login) = pool
-        .0
-        .lock()
-        .unwrap()
-        .login
-        .as_mut()
-        .filter(|v| v.ticket == ticket)
-    {
-        if let Some(sender) = login.cancel.take() {
-            let _ = sender.send(());
-        }
-    }
+    pool.0.lock().unwrap().cancel_login(ticket);
 }
 
 #[tauri::command]
-pub async fn sign_in(pool: State<'_, Pool>, home: String, ticket: String) -> Result<(), String> {
+pub async fn sign_in(
+    pool: State<'_, Pool>,
+    home: String,
+    ticket: String,
+) -> Result<String, String> {
     let root = resolve(&home)?;
     if !root.is_dir() {
         if !managed(&home) {
@@ -250,17 +289,11 @@ pub async fn sign_in(pool: State<'_, Pool>, home: String, ticket: String) -> Res
     let (tx, mut rx) = oneshot::channel();
     {
         let mut state = pool.0.lock().unwrap();
-        if state.login.is_some() {
-            return Err("另一个账号正在登录，请先完成或取消。".into());
-        }
-        if state.in_use(&root) {
-            return Err("该账号目录正在使用，请先断开对应标签。".into());
-        }
-        state.login = Some(Pending {
+        state.begin_login(Pending {
             home: root.clone(),
             ticket,
             cancel: Some(tx),
-        });
+        })?;
     }
     let result = async {
         let mut child = server(&root)?
@@ -339,11 +372,38 @@ mod tests {
         assert!(!state.in_use(&root.join("src")));
     }
 
+    #[test]
+    fn cancel_before_start_applies_only_to_one_attempt() {
+        let mut state = crate::Registry::default();
+        let pending = |ticket: &str| Pending {
+            home: std::env::current_dir().unwrap(),
+            ticket: ticket.into(),
+            cancel: None,
+        };
+        state.cancel_login("first".into());
+        assert!(state.begin_login(pending("first")).is_err());
+        assert!(state.login.is_none());
+        assert!(state.begin_login(pending("second")).is_ok());
+        state.cancel_login("first".into());
+        assert_eq!(state.login.unwrap().ticket, "second");
+    }
+
+    #[test]
+    fn rejects_unconfirmed_login_identity() {
+        for account in [
+            Value::Null,
+            json!({"type":"apikey","email":"a@example.test"}),
+            json!({"type":"chatgpt","email":" "}),
+        ] {
+            assert!(verified_email(&json!({"account":account})).is_err());
+        }
+    }
+
     fn simulate(
         wrong_root: bool,
         cancel: bool,
         success: bool,
-    ) -> (Result<(), String>, bool, String) {
+    ) -> (Result<String, String>, bool, String) {
         let root = std::env::current_dir().unwrap();
         let events = [
             json!({"id":0,"result":{"codexHome":if wrong_root {root.join("src")} else {root.clone()}}}),
@@ -351,6 +411,7 @@ mod tests {
             json!({"method":"account/updated","params":{"authMode":"chatgpt"}}),
             json!({"method":"account/login/completed","params":{"loginId":"other","success":!success}}),
             json!({"method":"account/login/completed","params":{"loginId":"expected","success":success}}),
+            json!({"id":3,"result":{"account":{"type":"chatgpt","email":"b@example.test"}}}),
         ];
         let stream = events
             .iter()
@@ -383,7 +444,8 @@ mod tests {
     #[test]
     fn login_matches_callback_even_after_account_notification() {
         let (result, opened, wire) = simulate(false, false, true);
-        assert!(opened && result.is_ok() && wire.contains("account/login/start"));
+        assert!(opened && wire.contains("account/login/start") && wire.contains("account/read"));
+        assert_eq!(result.unwrap(), "b@example.test");
         assert!(simulate(false, false, false).0.is_err());
     }
     #[test]

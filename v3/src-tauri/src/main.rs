@@ -24,6 +24,7 @@ struct Pool(Mutex<Registry>);
 struct Registry {
     active: HashMap<String, (String, Tx, PathBuf)>,
     login: Option<auth::Pending>,
+    cancelled_ticket: Option<String>,
 }
 impl Registry {
     fn in_use(&self, path: &Path) -> bool {

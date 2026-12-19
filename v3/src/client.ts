@@ -62,6 +62,24 @@ export const listening = listen<{ key: string; epoch: string; msg: Packet }>(
   throw Error("请在 Tauri 桌面应用中运行");
 });
 
+function verifyIdentity(email: string, target?: Account) {
+  if (!email?.trim()) throw Error("未能确认登录邮箱，请重新登录。");
+  if (target?.email && target.email.toLowerCase() !== email.toLowerCase())
+    throw Error(
+      "登录邮箱与原账号不一致。请重新选择原邮箱，或通过「＋」添加其他账号。",
+    );
+  for (const other of accounts.values()) {
+    if (
+      other !== target &&
+      other.ready &&
+      other.email.toLowerCase() === email.toLowerCase()
+    )
+      throw Error(
+        "该账号已在其他标签连接。请在浏览器中切换到另一个 ChatGPT 账号后重试。",
+      );
+  }
+}
+
 export class Account {
   epoch = "";
   email = "";
@@ -70,6 +88,7 @@ export class Account {
   status = "离线";
   ready = false;
   needsLogin = false;
+  identityConflict = false;
   busy = false;
   doing = "";
   turn = "";
@@ -79,6 +98,10 @@ export class Account {
   quotaError = "";
   private submitted?: Message;
   private turnError?: Packet;
+  private checkedReset?: number;
+  get canCompose() {
+    return this.ready && (!this.busy || !!(this.submitted && this.turn));
+  }
   get quota() {
     return this.usage.remaining;
   }
@@ -181,6 +204,7 @@ export class Account {
     this.busy = true;
     this.error = "";
     this.needsLogin = false;
+    this.identityConflict = false;
     this.status = "连接中";
     changed();
     const epoch = (this.epoch = crypto.randomUUID());
@@ -200,7 +224,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.5",
+          version: "3.0.0-alpha.6",
         },
       });
       await this.write({ method: "initialized", params: {} });
@@ -212,20 +236,13 @@ export class Account {
         this.needsLogin = true;
         throw Error("此目录还没有可用的 ChatGPT 登录，请先登录。");
       }
-      if (
-        this.email &&
-        this.email.toLowerCase() !== account.email.toLowerCase()
-      )
-        throw Error("登录身份已变化，请重新启动工作台，避免混用会话");
-      if (
-        [...accounts.values()].some(
-          (a) =>
-            a !== this &&
-            a.ready &&
-            a.email.toLowerCase() === account.email.toLowerCase(),
-        )
-      )
-        throw Error("该账号已在其他标签连接");
+      try {
+        verifyIdentity(account.email, this);
+      } catch (error) {
+        this.identityConflict = true;
+        this.needsLogin = true;
+        throw error;
+      }
       this.email = account.email;
       this.plan = account.planType;
       this.ready = true;
@@ -241,6 +258,21 @@ export class Account {
         await this.close(failure.message);
       }
     }
+  }
+  async checkQuotaReset(now = Date.now()) {
+    const reset = this.usage.resetAt;
+    if (
+      !this.ready ||
+      !this.quotaBlocked ||
+      this.quotaChecking ||
+      !reset ||
+      now < reset * 1000 + 2000 ||
+      this.checkedReset === reset
+    )
+      return;
+    // One check per reported deadline, even if the server keeps the old limit.
+    this.checkedReset = reset;
+    await this.refreshQuota();
   }
   async refreshQuota() {
     if (!this.ready || this.quotaChecking) return;
@@ -291,6 +323,7 @@ export class Account {
         limit: 60,
         ...(more ? { cursor: this.cursor } : {}),
       });
+      if (epoch !== this.epoch) return;
       this.list = [
         ...new Map<string, Entry>(
           [...(more ? this.list : []), ...r.data].map((e) => [e.id, e]),
@@ -338,6 +371,7 @@ export class Account {
         threadId: e.id,
         includeTurns: true,
       });
+      if (epoch !== this.epoch) return;
       if (thread.id !== e.id) throw Error("会话标识不一致");
       const c = this.cache.get(e.id) || new Conversation(thread.cwd);
       c.id = e.id;
@@ -347,6 +381,8 @@ export class Account {
       c.writable = false;
       c.messages = [];
       for (const t of thread.turns || []) {
+        if (t.status === "completed" || t.status === "interrupted")
+          c.failures.delete(t.id);
         const failure =
           c.failures.get(t.id) ??
           (t.status === "failed" ? explain(t.error).message : undefined);
@@ -459,7 +495,7 @@ export class Account {
       });
       if (this.epoch !== epoch || this.submitted !== pending) return;
       if (!r.turn?.id) throw Error("未收到运行标识");
-      if (r.turn.status === "failed") {
+      if (["failed", "completed", "interrupted"].includes(r.turn.status)) {
         this.finish(r.turn);
         return;
       }
@@ -470,6 +506,7 @@ export class Account {
     } catch (e) {
       if (
         pending &&
+        this.submitted === pending &&
         !this.turn &&
         this.chat === c &&
         this.busy &&
@@ -522,12 +559,15 @@ export class Account {
   }
   async stop() {
     if (!this.turn) return;
+    const epoch = this.epoch,
+      turn = this.turn;
     try {
       await this.rpc("turn/interrupt", {
         threadId: this.chat.id,
         turnId: this.turn,
       });
     } catch (e) {
+      if (this.epoch !== epoch || this.turn !== turn) return;
       this.error = "停止任务失败。" + explain(e).message;
       changed();
     }
@@ -604,14 +644,14 @@ export class Account {
       }
       return;
     }
+    const running = this.busy && (this.submitted || this.turn);
     if (m.id != null) {
       if (
         [
           "item/commandExecution/requestApproval",
           "item/fileChange/requestApproval",
         ].includes(m.method) &&
-        this.busy &&
-        this.doing !== "读取会话" &&
+        running &&
         p.threadId === c.id &&
         (!this.turn || p.turnId === this.turn)
       ) {
@@ -625,8 +665,7 @@ export class Account {
         }).catch(() => {});
       return;
     }
-    if (!this.busy || !c.id || c.id !== p.threadId || this.doing === "读取会话")
-      return;
+    if (!running || !c.id || c.id !== p.threadId) return;
     const turn = p.turnId || p.turn?.id;
     if (this.turn && turn && this.turn !== turn) return;
     switch (m.method) {
@@ -715,6 +754,13 @@ async function newProfile(name: string): Promise<Profile> {
 export class BrowserLogin {
   private ticket = "";
   private cancelling = false;
+  private candidate?: Profile;
+  get active() {
+    return !!this.ticket;
+  }
+  reset() {
+    if (!this.active) this.candidate = undefined;
+  }
   async cancel() {
     if (!this.ticket) return;
     this.cancelling = true;
@@ -726,16 +772,25 @@ export class BrowserLogin {
     this.ticket = crypto.randomUUID();
     this.cancelling = false;
     try {
-      const profile = target?.profile ?? (await newProfile(label.trim()));
+      // Keep the same directory on retry. Even a cancelled CLI login can
+      // create .codex-second before the browser has completed authorization.
+      const profile =
+        target?.profile ?? (this.candidate ??= await newProfile(label.trim()));
       const current = accounts.get(profile.key);
       if (current?.busy || current?.ready)
         throw Error("请先断开该账号，再重新登录。");
       if (this.cancelling) throw Error("已取消登录");
-      await invoke("sign_in", { ticket: this.ticket, home: profile.home });
+      const email = await invoke<string>("sign_in", {
+        ticket: this.ticket,
+        home: profile.home,
+      });
       if (this.cancelling) throw Error("已取消登录");
+      verifyIdentity(email, current);
       const account = current ?? new Account(profile);
+      account.email = email;
       if (!current) accounts.set(profile.key, account);
-      if (!target) account.profile.name = profile.name;
+      if (!target) account.profile.name = label.trim();
+      this.candidate = undefined;
       return account;
     } finally {
       this.ticket = "";

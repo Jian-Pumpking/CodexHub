@@ -1,4 +1,43 @@
-type WindowUsage = { usedPercent?: number; resetsAt?: number };
+type WindowUsage = {
+  usedPercent?: number;
+  resetsAt?: number;
+  windowDurationMins?: number;
+};
+type QuotaDetail = { label: string; remaining: number; resetsAt?: number };
+
+function windowLabel(minutes: number | undefined, fallback: string) {
+  if (!minutes || !Number.isSafeInteger(minutes) || minutes < 0)
+    return fallback;
+  if (minutes === 10080) return "每周";
+  if (minutes % 1440 === 0) return minutes / 1440 + " 天";
+  if (minutes % 60 === 0) return minutes / 60 + " 小时";
+  return minutes + " 分钟";
+}
+
+function quotaDetails(q: Snapshot | null | undefined): QuotaDetail[] {
+  const details: QuotaDetail[] = [];
+  for (const key of ["primary", "secondary"] as const) {
+    const w = q?.[key];
+    if (typeof w?.usedPercent !== "number" || !Number.isFinite(w.usedPercent))
+      continue;
+    details.push({
+      label: windowLabel(
+        w.windowDurationMins,
+        key === "primary" ? "主要限额" : "次要限额",
+      ),
+      remaining: Math.max(0, Math.min(100, 100 - w.usedPercent)),
+      resetsAt: w.resetsAt,
+    });
+  }
+  const cap = q?.individualLimit;
+  if (cap && cap.limit !== "unlimited" && Number.isFinite(cap.remainingPercent))
+    details.push({
+      label: "个人限额",
+      remaining: Math.max(0, Math.min(100, cap.remainingPercent)),
+      resetsAt: cap.resetsAt,
+    });
+  return details;
+}
 type Snapshot = {
   primary?: WindowUsage | null;
   secondary?: WindowUsage | null;
@@ -70,6 +109,7 @@ export function explain(error: unknown) {
 // Keep a denial until a fresh usage read confirms recovery. A reset time
 // or a sparse account/rateLimits/updated event alone is not permission.
 export class Usage {
+  details: QuotaDetail[] = [];
   remaining?: number;
   resetAt?: number;
   revision = 0;
@@ -93,22 +133,9 @@ export class Usage {
     if (fromRead && allowed === true) this.denied = false;
     if (q?.spendControlReached === true) this.spendBlocked = true;
     if (fromRead && q?.spendControlReached === false) this.spendBlocked = false;
-    const windows = [q?.primary, q?.secondary].filter(
-      (w): w is WindowUsage =>
-        typeof w?.usedPercent === "number" && Number.isFinite(w.usedPercent),
-    );
-    const cap = q?.individualLimit;
-    if (
-      cap &&
-      cap.limit !== "unlimited" &&
-      Number.isFinite(cap.remainingPercent)
-    )
-      windows.push({
-        usedPercent: 100 - cap.remainingPercent,
-        resetsAt: cap.resetsAt,
-      });
+    const windows = quotaDetails(q);
     const left = windows.length
-      ? Math.max(0, 100 - Math.max(0, ...windows.map((w) => w.usedPercent!)))
+      ? Math.min(...windows.map((w) => w.remaining))
       : undefined;
     // A concurrent denial must take precedence over a positive read started earlier.
     // Positive progress notifications must not cancel a pending recovery check.
@@ -129,12 +156,16 @@ export class Usage {
     if (this.blocked) {
       this.remaining = 0;
       const resets = windows
-        .filter((w) => w.usedPercent! >= 100 && w.resetsAt)
+        .filter((w) => w.remaining === 0 && w.resetsAt)
         .map((w) => w.resetsAt!);
       if (resets.length) this.resetAt = Math.max(...resets);
+      if (left === 0 || fromRead) this.details = windows;
     } else {
       this.resetAt = undefined;
-      if (left !== undefined || fromRead) this.remaining = left;
+      if (left !== undefined || fromRead) {
+        this.remaining = left;
+        this.details = windows;
+      }
     }
   }
 }
