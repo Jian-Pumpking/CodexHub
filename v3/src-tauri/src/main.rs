@@ -11,10 +11,12 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
+    time::{timeout, Duration},
 };
 
-type Tx = mpsc::Sender<Value>;
+type Outbound = (Value, oneshot::Sender<()>);
+type Tx = mpsc::Sender<Outbound>;
 #[derive(Default)]
 struct Pool(Mutex<HashMap<String, (String, Tx)>>);
 
@@ -95,7 +97,7 @@ async fn connect(
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (tx, mut rx) = mpsc::channel::<Value>(64);
+    let (tx, mut rx) = mpsc::channel::<Outbound>(64);
     pool.0
         .lock()
         .unwrap()
@@ -109,13 +111,18 @@ async fn connect(
         loop {
             tokio::select! {
                 packet = rx.recv() => {
-                    let Some(packet) = packet else { break };
+                    let Some((packet, written)) = packet else { break };
                     if !initialized && (packet["method"] != "initialize" || packet["id"] != 0) {
                         break;
                     }
                     let mut bytes = packet.to_string().into_bytes();
                     bytes.push(b'\n');
-                    if input.write_all(&bytes).await.is_err() { break }
+                    if !matches!(timeout(Duration::from_secs(15), input.write_all(&bytes)).await, Ok(Ok(()))) {
+                        reason = "写入 Codex 失败，请重新连接并核对任务状态";
+                        break;
+                    }
+                    // Only acknowledge a decision after the full JSON line reaches stdin.
+                    let _ = written.send(());
                 },
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
@@ -203,11 +210,19 @@ mod tests {
 }
 
 #[tauri::command]
-fn packet(pool: State<Pool>, key: String, epoch: String, data: Value) -> Result<(), String> {
-    let guard = pool.0.lock().unwrap();
-    let (_, tx) = guard
+async fn packet(
+    pool: State<'_, Pool>,
+    key: String,
+    epoch: String,
+    data: Value,
+) -> Result<(), String> {
+    let tx = pool
+        .0
+        .lock()
+        .unwrap()
         .get(&key)
         .filter(|(e, _)| e == &epoch)
+        .map(|(_, tx)| tx.clone())
         .ok_or("连接已失效")?;
     match data["method"].as_str() {
         Some(
@@ -233,7 +248,10 @@ fn packet(pool: State<Pool>, key: String, epoch: String, data: Value) -> Result<
             && (data.get("result").is_some() || data.get("error").is_some()) => {}
         _ => return Err("不支持该请求".into()),
     }
-    tx.try_send(data).map_err(|_| "连接不可用或繁忙".into())
+    let (written, receipt) = oneshot::channel();
+    tx.try_send((data, written))
+        .map_err(|_| "连接不可用或繁忙")?;
+    receipt.await.map_err(|_| "写入 Codex 失败".into())
 }
 
 fn main() {

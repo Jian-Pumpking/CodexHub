@@ -62,8 +62,14 @@ export class Account {
   loading = false;
   search = "";
   approval: Packet[] = [];
+  deciding?: Packet;
+  approvalError = "";
   chat = new Conversation("");
-  cache = new Map<string, Conversation>();
+  cache = new Map<string, Conversation>([["new:", this.chat]]);
+  get hasUnassignedDraft() {
+    const initial = this.cache.get("new:");
+    return initial !== this.chat && !!initial?.draft;
+  }
   private seq = 0;
   private calls = new Map<
     number,
@@ -103,11 +109,13 @@ export class Account {
     this.loading = false;
     this.status = "离线";
     this.turn = this.doing = "";
-    this.approval = [];
+    this.clearApprovals();
     this.error = reason;
     this.quota = undefined;
-    for (const c of this.cache.values()) c.attached = false;
-    this.chat.attached = false;
+    for (const c of new Set([this.chat, ...this.cache.values()])) {
+      c.attached = false;
+      c.writable = false;
+    }
     for (const call of this.calls.values()) call.reject(Error("已断开"));
     this.calls.clear();
     changed();
@@ -195,11 +203,22 @@ export class Account {
       }
     }
   }
-  fresh(dir: string) {
+  fresh(dir: string, transferDraft = false) {
     if (this.busy) return;
+    const previous = this.chat;
     const k = "new:" + normalize(dir);
     if (!this.cache.has(k)) this.cache.set(k, new Conversation(dir));
     this.chat = this.cache.get(k)!;
+    if (
+      transferDraft &&
+      dir &&
+      !previous.dir &&
+      !previous.id &&
+      !this.chat.draft
+    ) {
+      this.chat.draft = previous.draft;
+      previous.draft = "";
+    }
     this.error = "";
     changed();
   }
@@ -253,8 +272,8 @@ export class Account {
   }
   async send() {
     const c = this.chat,
-      text = c.draft.trim();
-    if (!text || !this.ready || this.busy || !c.dir) return;
+      text = c.draft;
+    if (!text.trim() || !this.ready || this.busy || !c.dir) return;
     const epoch = this.epoch;
     this.busy = true;
     this.doing = "准备会话";
@@ -289,7 +308,7 @@ export class Account {
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
         if (!c.id) {
           this.cache.delete("new:" + normalize(c.dir));
-          c.name = text.slice(0, 52);
+          c.name = text.trim().slice(0, 52);
         } else if (!c.owned) {
           const original = Object.assign(new Conversation(c.dir), c, {
             draft: "",
@@ -351,17 +370,38 @@ export class Account {
       changed();
     }
   }
-  async decide(allow: boolean) {
-    const req = this.approval.shift();
+  private clearApprovals() {
+    this.approval = [];
+    this.deciding = undefined;
+    this.approvalError = "";
+  }
+  private resolveApproval(req: Packet) {
+    if (this.approval[0] === req) {
+      this.deciding = undefined;
+      this.approvalError = "";
+    }
+    this.approval = this.approval.filter((item) => item !== req);
+  }
+  async decide(allow: boolean, req = this.approval[0]) {
+    if (!req || req !== this.approval[0] || this.deciding || !this.ready)
+      return;
+    this.deciding = req;
+    this.approvalError = "";
     changed();
-    if (req)
+    try {
       await this.write({
         id: req.id,
         result: { decision: allow ? "accept" : "decline" },
-      }).catch((e) => {
-        this.error = String(e);
-        changed();
       });
+      if (this.deciding === req) this.resolveApproval(req);
+    } catch (e) {
+      if (this.deciding === req) {
+        this.deciding = undefined;
+        this.approvalError = "审批回复未送达，请重新选择。 " + String(e);
+      }
+    } finally {
+      changed();
+    }
   }
   receive(m: Packet) {
     const p = m.params || {},
@@ -380,6 +420,14 @@ export class Account {
       this.limits(p.rateLimits);
       return;
     }
+    if (m.method === "serverRequest/resolved" && p.threadId === c.id) {
+      const req = this.approval.find((item) => item.id === p.requestId);
+      if (req) {
+        this.resolveApproval(req);
+        changed();
+      }
+      return;
+    }
     if (m.id != null) {
       if (
         [
@@ -391,6 +439,7 @@ export class Account {
         p.threadId === c.id &&
         (!this.turn || p.turnId === this.turn)
       ) {
+        if (this.approval.some((item) => item.id === m.id)) return;
         this.approval.push(m);
         changed();
       } else
@@ -440,7 +489,7 @@ export class Account {
       case "turn/completed":
         this.turn = this.doing = "";
         this.busy = false;
-        this.approval = [];
+        this.clearApprovals();
         this.unread = true;
         if (p.turn.status === "failed")
           this.error = p.turn.error?.message || "任务失败";

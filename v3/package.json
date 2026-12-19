@@ -1,6 +1,6 @@
 {
   "name": "codex-hub",
-  "version": "3.0.0-alpha.2",
+  "version": "3.0.0-alpha.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,9 @@
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
     "desktop": "tauri dev",
-    "package": "tauri build --no-bundle"
+    "package": "tauri build --no-bundle",
+    "installer": "tauri build --bundles nsis",
+    "test": "node --experimental-transform-types --test tests/client.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

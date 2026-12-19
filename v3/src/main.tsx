@@ -189,14 +189,8 @@ function App() {
   async function choose() {
     if (a.busy) return;
     const dir = await pick();
-    if (!dir || a.busy) return;
-    const transfer = !c.dir ? c.draft : "";
-    a.fresh(dir);
-    if (transfer && !a.chat.draft) {
-      a.chat.draft = transfer;
-      c.draft = "";
-      changed();
-    }
+    if (!dir || !a.ready || a.busy || a.chat !== c) return;
+    a.fresh(dir, true);
     input.current?.focus();
   }
   function manage(v?: Account) {
@@ -310,6 +304,18 @@ function App() {
             <Plus />
             新会话<kbd>Ctrl N</kbd>
           </button>
+          {a.ready && a.hasUnassignedDraft && (
+            <button
+              disabled={a.busy}
+              onClick={() => {
+                a.fresh("");
+                input.current?.focus();
+              }}
+            >
+              <Pencil />
+              恢复未选项目的草稿
+            </button>
+          )}
           <label className="search">
             <Search />
             <input
@@ -557,8 +563,26 @@ function App() {
                     .filter(Boolean)
                     .join("\n") || "请核对当前任务"}
                 </pre>
-                <button onClick={() => a.decide(false)}>拒绝</button>
-                <button className="primary" onClick={() => a.decide(true)}>
+                {a.approvalError && (
+                  <div role="alert" className="error">
+                    {a.approvalError}
+                  </div>
+                )}
+                <button
+                  disabled={!!a.deciding}
+                  onClick={(e) => {
+                    if (e.detail <= 1) void a.decide(false, approval);
+                  }}
+                >
+                  拒绝
+                </button>
+                <button
+                  className="primary"
+                  disabled={!!a.deciding}
+                  onClick={(e) => {
+                    if (e.detail <= 1) void a.decide(true, approval);
+                  }}
+                >
                   允许本次
                 </button>
               </div>

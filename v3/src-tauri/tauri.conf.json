@@ -1,7 +1,7 @@
 {
   "productName": "Codex Hub",
   "identifier": "com.codexhub.desktop3",
-  "version": "3.0.0-alpha.2",
+  "version": "3.0.0-alpha.3",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -36,7 +36,14 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese"],
+        "installMode": "currentUser"
+      }
+    },
     "icon": [
       "icons/icon.ico"
     ]

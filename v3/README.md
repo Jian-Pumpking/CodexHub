@@ -1,4 +1,4 @@
-# Codex Hub 3.0 Alpha 2
+# Codex Hub 3.0 Alpha 3
 
 Windows x64 桌面工作台。此目录独立于经典版和 `next/`，无需迁移 2.0.3 配置。Rust 管理每个账号的 Codex app-server 子进程，Tauri 2 提供本机窗口和目录选择，React 负责会话视图。
 
@@ -15,7 +15,16 @@ npm.cmd ci
 npm.cmd run desktop
 ```
 
-开发启动使用本机 1420 端口。单独运行 Vite 无法访问账号和文件夹。生成本机免安装程序可用 `npm.cmd run package`，默认输出 `src-tauri/target/release/codex-hub.exe`。暂未提供签名或安装器。
+开发启动使用本机 1420 端口。单独运行 Vite 无法访问账号和文件夹。运行 `npm.cmd run installer` 可生成当前用户安装的简体中文 NSIS 安装包，默认输出在 `src-tauri/target/release/bundle/nsis/`。安装包未签名，测试机仍需 Codex CLI 和各账号的登录配置。
+
+## Alpha 3 回归检查
+
+在 `v3/` 目录运行 `npm.cmd test` 和 `cargo test --locked --manifest-path src-tauri/Cargo.toml`。前端测试用模拟消息校验会话状态，无需登录。请在 Windows 测试机重点验证以下行为。
+
+- 账号断开后，当前和缓存的会话都恢复只读，其他账号不受影响。
+- 审批回复发送失败时，若连接仍有效，可对原请求重试。等待回复写入期间会禁用审批按钮。
+- 未选项目时按 Ctrl+N 保留原草稿。所选项目已有草稿时，侧栏可找回未选项目的草稿。
+- 发送消息或发送失败后恢复草稿时，保留原有缩进和空行。
 
 ## 账号与工作目录
 
