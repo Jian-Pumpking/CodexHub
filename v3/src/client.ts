@@ -10,6 +10,7 @@ export type Entry = {
   name?: string;
   preview?: string;
   updatedAt: number;
+  forkedFromId?: string | null;
 };
 export type Message = {
   role: "user" | "assistant";
@@ -31,7 +32,53 @@ function streamChanged() {
 export const pick = () => invoke<string | null>("folder");
 export const base = (dir: string) =>
   dir.split(/[\\/]/).filter(Boolean).pop() || dir;
-export const title = (e: Entry) => e.name || e.preview || "未命名会话";
+export const title = (e: Entry) => {
+  const name = e.name || e.preview || "未命名会话";
+  return e.forkedFromId && !name.startsWith("副本 · ")
+    ? "副本 · " + name
+    : name;
+};
+export type Model = {
+  id: string;
+  label: string;
+  efforts: string[];
+  recommended: string;
+  isDefault: boolean;
+};
+const validOption = (s: unknown): s is string =>
+  typeof s === "string" &&
+  !!s.trim() &&
+  s.length <= 256 &&
+  !/[\u0000-\u001f\u007f]/.test(s);
+export function parseModel(raw: Packet): Model | undefined {
+  if (
+    !raw ||
+    raw.hidden ||
+    !validOption(raw.model) ||
+    (Array.isArray(raw.inputModalities) &&
+      !raw.inputModalities.includes("text"))
+  )
+    return;
+  const efforts = [
+    ...new Set<string>(
+      (Array.isArray(raw.supportedReasoningEfforts)
+        ? raw.supportedReasoningEfforts
+        : []
+      )
+        .map((o: Packet) => o?.reasoningEffort)
+        .filter(validOption),
+    ),
+  ];
+  return {
+    id: raw.model,
+    label: validOption(raw.displayName) ? raw.displayName : raw.model,
+    efforts,
+    recommended: efforts.includes(raw.defaultReasoningEffort)
+      ? raw.defaultReasoningEffort
+      : "",
+    isDefault: raw.isDefault === true,
+  };
+}
 const normalize = (path: string) =>
   path
     .replace(/^\\\\\?\\/, "")
@@ -44,7 +91,11 @@ export class Conversation {
   draft = "";
   writable = false;
   attached = false;
-  owned = false;
+  forkNext = false;
+  model = "";
+  effort = "";
+  savedModel = "";
+  savedEffort = "";
   diff = "";
   sendError = "";
   failures = new Map<string, string>();
@@ -96,6 +147,134 @@ export class Account {
   readonly usage = new Usage();
   quotaChecking = false;
   quotaError = "";
+  models: Model[] = [];
+  modelsLoading = false;
+  modelsError = "";
+  private preference = { model: "", effort: "" };
+  // The app-server keeps an exclusive writer even for idle loaded threads.
+  // Rotate only this idle account when handing it off or changing its sandbox.
+  private loaded = new Map<string, boolean>();
+  private restarting = false;
+  nativeOpening = false;
+  nativeThread: string | null = null;
+  get activeModel() {
+    return this.models.find(
+      (m) => m.id === (this.chat.model || this.chat.savedModel),
+    );
+  }
+  get modelUnavailable() {
+    const { model, effort } = this.chat;
+    return (
+      (!!model && !this.activeModel) ||
+      (!!effort && !this.activeModel?.efforts.includes(effort))
+    );
+  }
+  selectModel(id: string) {
+    if (!this.ready || this.busy || this.modelsLoading) return;
+    const model = this.models.find((m) => m.id === id);
+    if (id && !model) return;
+    this.chat.model = id;
+    this.chat.effort = model?.recommended || "";
+    if (!this.chat.id)
+      this.preference = { model: id, effort: this.chat.effort };
+    changed();
+  }
+  selectEffort(value: string) {
+    if (
+      !this.ready ||
+      this.busy ||
+      this.modelsLoading ||
+      (value && !this.activeModel?.efforts.includes(value))
+    )
+      return;
+    this.chat.effort = value;
+    if (!this.chat.id)
+      this.preference = { model: this.chat.model, effort: value };
+    changed();
+  }
+  async refreshModels() {
+    if (!this.ready || this.modelsLoading || this.busy) return;
+    const epoch = this.epoch,
+      models = new Map<string, Model>(),
+      seen = new Set<string>();
+    this.modelsLoading = true;
+    this.modelsError = "";
+    changed();
+    try {
+      let cursor = "";
+      do {
+        const page = await this.rpc("model/list", {
+          limit: 80,
+          includeHidden: false,
+          ...(cursor ? { cursor } : {}),
+        });
+        if (epoch !== this.epoch) return;
+        if (!Array.isArray(page.data)) throw Error("模型列表响应异常");
+        for (const item of page.data) {
+          const m = parseModel(item);
+          if (m && !models.has(m.id)) models.set(m.id, m);
+        }
+        cursor = page.nextCursor || "";
+        if (
+          cursor &&
+          (typeof cursor !== "string" || seen.has(cursor) || seen.size >= 50)
+        )
+          throw Error("模型列表分页异常");
+        seen.add(cursor);
+      } while (cursor);
+      this.models = [...models.values()];
+      if (!this.models.length) this.modelsError = "当前账号未返回可选模型。";
+    } catch {
+      if (epoch === this.epoch) this.modelsError = "模型列表读取失败，请重试。";
+    } finally {
+      if (epoch === this.epoch) {
+        this.modelsLoading = false;
+        changed();
+      }
+    }
+  }
+  async openNative() {
+    if (!this.ready || this.nativeOpening || (this.busy && !this.turn)) return;
+    const c = this.chat,
+      threadId = (!this.busy && c.id) || null;
+    if (!this.busy && this.loaded.size && !(await this.connect(true))) return;
+    if (!this.ready || this.chat !== c) return;
+    const epoch = this.epoch;
+    this.nativeOpening = true;
+    changed();
+    try {
+      await invoke("open_native", { key: this.key, epoch, threadId });
+      if (epoch !== this.epoch) return;
+      if (threadId) {
+        c.attached = false;
+        c.writable = false;
+      }
+      this.nativeThread = threadId ?? "";
+    } catch (e) {
+      if (epoch === this.epoch) this.error = explain(e).message;
+    } finally {
+      if (epoch === this.epoch) {
+        this.nativeOpening = false;
+        changed();
+      }
+    }
+  }
+  async reloadCurrent() {
+    const c = this.chat;
+    if (!c.id || this.busy || !this.ready) return;
+    await this.open(
+      this.list.find((t) => t.id === c.id) ?? {
+        id: c.id,
+        name: c.name,
+        cwd: c.dir,
+        updatedAt: 0,
+      },
+    );
+    if (!this.error && this.chat === c) {
+      this.nativeThread = null;
+      void this.refresh();
+    }
+  }
   private submitted?: Message;
   private turnError?: Packet;
   private checkedReset?: number;
@@ -109,7 +288,12 @@ export class Account {
     return this.usage.blocked;
   }
   get sendBlocked() {
-    return this.quotaBlocked || this.quotaChecking;
+    return (
+      this.quotaBlocked ||
+      this.quotaChecking ||
+      this.modelUnavailable ||
+      this.nativeOpening
+    );
   }
   list: Entry[] = [];
   cursor = "";
@@ -161,7 +345,11 @@ export class Account {
         this.calls.set(id, { resolve, reject });
         timer = window.setTimeout(
           () => reject(Error(method + " 超时，请刷新历史核对结果")),
-          method === "account/rateLimits/read" ? 12000 : 60000,
+          method === "account/rateLimits/read" ||
+            method === "model/list" ||
+            method === "windowsSandbox/readiness"
+            ? 12000
+            : 60000,
         );
         this.write({ id, method, params }).catch(reject);
       });
@@ -179,9 +367,16 @@ export class Account {
       this.markFailed(failure, this.turn);
     }
     this.epoch = "";
+    this.loaded.clear();
+    this.restarting = false;
     this.ready = false;
     this.busy = false;
     this.loading = false;
+    this.models = [];
+    this.modelsLoading = false;
+    this.modelsError = "";
+    this.nativeOpening = false;
+    this.nativeThread = null;
     this.status = "离线";
     this.turn = this.doing = "";
     this.clearApprovals();
@@ -197,11 +392,20 @@ export class Account {
     for (const call of this.calls.values()) call.reject(Error("已断开"));
     this.calls.clear();
     changed();
-    return invoke("disconnect", { key: this.key, epoch });
+    return invoke("disconnect", { key: this.key, epoch }).catch(() => {});
   }
-  async connect() {
-    if (this.busy || this.ready) return;
+  async connect(restart = false) {
+    if (
+      this.busy ||
+      this.ready !== restart ||
+      this.turn ||
+      this.approval.length
+    )
+      return false;
+    const old = this.epoch;
     this.busy = true;
+    this.restarting = restart;
+    if (restart) this.doing = "正在释放会话并核对账号";
     this.error = "";
     this.needsLogin = false;
     this.identityConflict = false;
@@ -209,13 +413,24 @@ export class Account {
     changed();
     const epoch = (this.epoch = crypto.randomUUID());
     try {
+      if (restart) {
+        for (const call of this.calls.values())
+          call.reject(Error("正在重新连接"));
+        this.calls.clear();
+        this.loaded.clear();
+        for (const c of new Set([this.chat, ...this.cache.values()]))
+          c.attached = false;
+        this.loading = this.modelsLoading = this.quotaChecking = false;
+        await invoke("disconnect", { key: this.key, epoch: old });
+      }
       await listening;
+      if (this.epoch !== epoch) return false;
       const available = await invoke<boolean>("connect", {
         key: this.key,
         home: this.profile.home,
         epoch,
       });
-      if (this.epoch !== epoch) return;
+      if (this.epoch !== epoch) return false;
       if (available === false) {
         this.needsLogin = true;
         throw Error("尚未设置此账号，请使用 ChatGPT 登录。");
@@ -224,14 +439,16 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.6",
+          version: "3.0.0-alpha.7",
         },
       });
+      if (this.epoch !== epoch) return false;
       await this.write({ method: "initialized", params: {} });
+      if (this.epoch !== epoch) return false;
       const { account } = await this.rpc("account/read", {
         refreshToken: false,
       });
-      if (this.epoch !== epoch) return;
+      if (this.epoch !== epoch) return false;
       if (!account?.email || account.type !== "chatgpt") {
         this.needsLogin = true;
         throw Error("此目录还没有可用的 ChatGPT 登录，请先登录。");
@@ -247,16 +464,28 @@ export class Account {
       this.plan = account.planType;
       this.ready = true;
       this.status = "已连接";
+      this.restarting = false;
+      if (restart) {
+        await this.refreshQuota();
+        if (this.epoch !== epoch) return false;
+        this.doing = "";
+        this.busy = false;
+        changed();
+        return true;
+      }
       this.busy = false;
       const check = this.refreshQuota();
       void this.refresh();
+      void this.refreshModels();
       await check;
+      return this.epoch === epoch && this.ready;
     } catch (e) {
       if (this.epoch === epoch) {
         const failure = explain(e);
         if (failure.message.includes("登录已失效")) this.needsLogin = true;
         await this.close(failure.message);
       }
+      return false;
     }
   }
   async checkQuotaReset(now = Date.now()) {
@@ -275,7 +504,7 @@ export class Account {
     await this.refreshQuota();
   }
   async refreshQuota() {
-    if (!this.ready || this.quotaChecking) return;
+    if (!this.ready || this.restarting || this.quotaChecking) return;
     const epoch = this.epoch,
       revision = this.usage.revision;
     this.quotaChecking = true;
@@ -305,13 +534,13 @@ export class Account {
   releaseIdle() {
     for (const c of this.cache.values()) {
       if (c === this.chat) continue;
-      // open() reloads history. Keep drafts, failure labels and ownership.
+      // open() reloads history. Keep drafts, model choices and failure labels.
       if (c.messages.length) c.messages = [];
       c.diff = "";
     }
   }
   async refresh(more = false) {
-    if (!this.ready || this.loading) return;
+    if (!this.ready || this.restarting || this.loading) return;
     const epoch = this.epoch;
     this.loading = true;
     changed();
@@ -344,7 +573,8 @@ export class Account {
     if (this.busy) return;
     const previous = this.chat;
     const k = "new:" + normalize(dir);
-    if (!this.cache.has(k)) this.cache.set(k, new Conversation(dir));
+    if (!this.cache.has(k))
+      this.cache.set(k, Object.assign(new Conversation(dir), this.preference));
     this.chat = this.cache.get(k)!;
     if (
       transferDraft &&
@@ -360,7 +590,7 @@ export class Account {
     changed();
   }
   async open(e: Entry) {
-    if (this.busy || !this.ready) return;
+    if (this.busy || !this.ready || this.nativeOpening) return;
     this.busy = true;
     this.doing = "读取会话";
     this.error = "";
@@ -375,7 +605,18 @@ export class Account {
       if (thread.id !== e.id) throw Error("会话标识不一致");
       const c = this.cache.get(e.id) || new Conversation(thread.cwd);
       c.id = e.id;
-      c.name = title(e);
+      c.name = title({
+        ...e,
+        forkedFromId: thread.forkedFromId ?? e.forkedFromId,
+      });
+      c.savedModel = thread.model ?? c.savedModel;
+      c.savedEffort = thread.reasoningEffort ?? c.savedEffort;
+      // Preserve unsent per-conversation choices when revisiting a draft.
+      if (!c.draft) {
+        c.model = "";
+        c.effort = "";
+      }
+      c.forkNext = false;
       c.dir = thread.cwd;
       c.attached = false;
       c.writable = false;
@@ -421,6 +662,22 @@ export class Account {
       text = c.draft;
     if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
       return;
+    if (
+      c.id &&
+      !c.forkNext &&
+      this.loaded.has(c.id) &&
+      this.loaded.get(c.id) !== c.writable
+    ) {
+      if (!(await this.connect(true))) return;
+      if (
+        !this.ready ||
+        this.busy ||
+        this.chat !== c ||
+        c.draft !== text ||
+        this.sendBlocked
+      )
+        return;
+    }
     const epoch = this.epoch;
     this.busy = true;
     this.doing = "准备会话";
@@ -431,13 +688,41 @@ export class Account {
     changed();
     let pending: Message | undefined;
     try {
-      if (!c.attached) {
+      if (!c.attached || (c.id && c.forkNext)) {
+        // Reopen by server ID, including after a restart. Only an explicit
+        // request for a copy may create a second history record.
         const method = !c.id
           ? "thread/start"
-          : c.owned
-            ? "thread/resume"
-            : "thread/fork";
+          : c.forkNext
+            ? "thread/fork"
+            : "thread/resume";
+        if (c.writable) {
+          // Legacy CLIs may lack this diagnostic. The returned sandbox is
+          // always checked again before a prompt is dispatched.
+          const readiness = await this.rpc("windowsSandbox/readiness").catch(
+            () => null,
+          );
+          if (this.epoch !== epoch) return;
+          if (
+            readiness?.status === "notConfigured" ||
+            readiness?.status === "updateRequired"
+          )
+            throw Error(
+              "Windows 沙箱" +
+                (readiness.status === "notConfigured"
+                  ? "尚未配置"
+                  : "需要更新") +
+                "，请在原生窗口完成设置后重新连接，或切回只读。草稿已保留。",
+            );
+          if (this.sendBlocked)
+            throw Error(
+              this.quotaBlocked
+                ? quotaMessage
+                : "正在核对账号状态，请稍后再发送。",
+            );
+        }
         const r = await this.rpc(method, {
+          ...(c.model ? { model: c.model } : {}),
           cwd: c.dir,
           sandbox: c.writable ? "workspace-write" : "read-only",
           approvalPolicy: "on-request",
@@ -447,8 +732,19 @@ export class Account {
         if (this.epoch !== epoch) return;
         const id = r.thread?.id;
         if (
+          id &&
+          (r.sandbox?.type === "readOnly" ||
+            r.sandbox?.type === "workspaceWrite")
+        )
+          this.loaded.set(id, r.sandbox.type === "workspaceWrite");
+        if (c.writable && r.sandbox?.type === "readOnly")
+          throw Error(
+            "Codex 只授予了只读权限，未发送提问。请检查 Windows 沙箱和项目权限，或切换为只读。",
+          );
+        if (
           !id ||
           normalize(r.cwd) !== normalize(c.dir) ||
+          (r.thread.cwd && normalize(r.thread.cwd) !== normalize(c.dir)) ||
           r.sandbox?.type !== (c.writable ? "workspaceWrite" : "readOnly") ||
           r.approvalPolicy !== "on-request" ||
           r.approvalsReviewer !== "user" ||
@@ -456,27 +752,40 @@ export class Account {
           (method === "thread/fork" && id === c.id)
         )
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
+        if (
+          method === "thread/resume" &&
+          (r.thread.status?.type === "active" ||
+            r.thread.turns?.at(-1)?.status === "inProgress")
+        )
+          throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
         // A quota update may arrive while creating a thread. Leave the editor
         // in the original draft slot until it is safe to start a turn.
-        if (this.sendBlocked)
+        if (this.sendBlocked && method !== "thread/fork")
           throw Error(
             this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
           );
         if (!c.id) {
           this.cache.delete("new:" + normalize(c.dir));
           c.name = text.trim().slice(0, 52);
-        } else if (!c.owned) {
+        } else if (method === "thread/fork") {
           const original = Object.assign(new Conversation(c.dir), c, {
             draft: "",
+            attached: false,
+            forkNext: false,
+            model: "",
+            effort: "",
             messages: [...c.messages],
             failures: new Map(c.failures),
             writable: false,
           });
           this.cache.set(c.id, original);
-          c.name = "副本 · " + c.name;
+          if (!c.name.startsWith("副本 · ")) c.name = "副本 · " + c.name;
         }
         c.id = id;
-        c.attached = c.owned = true;
+        c.forkNext = false;
+        c.savedModel = r.model ?? c.savedModel;
+        c.savedEffort = r.reasoningEffort ?? c.savedEffort;
+        c.attached = true;
         this.cache.set(id, c);
       }
       if (this.epoch !== epoch) return;
@@ -492,9 +801,13 @@ export class Account {
       const r = await this.rpc("turn/start", {
         threadId: c.id,
         input: [{ type: "text", text }],
+        ...(c.model ? { model: c.model } : {}),
+        ...(c.effort ? { effort: c.effort } : {}),
       });
       if (this.epoch !== epoch || this.submitted !== pending) return;
       if (!r.turn?.id) throw Error("未收到运行标识");
+      if (c.model) c.savedModel = c.model;
+      if (c.effort) c.savedEffort = c.effort;
       if (["failed", "completed", "interrupted"].includes(r.turn.status)) {
         this.finish(r.turn);
         return;
@@ -523,7 +836,7 @@ export class Account {
           this.submitted = undefined;
           this.busy = false;
           this.doing = "";
-          c.attached = false;
+          if (!pending) c.attached = false;
         }
       }
     } finally {
@@ -624,6 +937,12 @@ export class Account {
     }
     if (m.method === "hub/disconnected") {
       void this.close(p.reason);
+      return;
+    }
+    if (m.method === "thread/closed" && p.threadId) {
+      this.loaded.delete(p.threadId);
+      const closed = this.cache.get(p.threadId);
+      if (closed) closed.attached = false;
       return;
     }
     if (m.method === "account/rateLimits/updated") {

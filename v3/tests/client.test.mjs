@@ -13,7 +13,7 @@ mockIPC(
   },
   { shouldMockEvents: true },
 );
-const { Account, accounts, listening, BrowserLogin, importProfile } =
+const { Account, accounts, listening, BrowserLogin, importProfile, title } =
   await import("../src/client.ts");
 await listening;
 
@@ -101,6 +101,7 @@ test("reconnect requests a read-only sandbox and keeps identity checks", async (
       initialize: {},
       "account/read": { account: { type: "chatgpt", email } },
       "thread/list": { data: [] },
+      "model/list": { data: [] },
       "account/rateLimits/read": {},
     }[p.method];
     assert.ok(result, p.method);
@@ -661,6 +662,7 @@ test("adding the second login fills an unused B and keeps the active A task runn
         account: { type: "chatgpt", email: "b@example.test", planType: "plus" },
       },
       "thread/list": { data: [] },
+      "model/list": { data: [] },
       "account/rateLimits/read": {
         rateLimits: { primary: { usedPercent: 20 } },
       },
@@ -858,16 +860,14 @@ test("quota recovery checks each connected account once at its own latest deadli
   write = (p, key) => {
     assert.equal(p.method, "account/rateLimits/read");
     calls.push(key);
-    accounts
-      .get(key)
-      .receive({
-        id: p.id,
-        result: {
-          rateLimits: {
-            primary: { usedPercent: key === "b" ? 20 : 100, resetsAt: 20 },
-          },
+    accounts.get(key).receive({
+      id: p.id,
+      result: {
+        rateLimits: {
+          primary: { usedPercent: key === "b" ? 20 : 100, resetsAt: 20 },
         },
-      });
+      },
+    });
   };
   const tick = (now) =>
     Promise.all([...accounts.values()].map((v) => v.checkQuotaReset(now)));
@@ -928,7 +928,6 @@ test("a stale turn completion during thread resume does not unlock the composer"
   const a = account();
   prepare(a, "resume");
   a.chat.attached = false;
-  a.chat.owned = true;
   write = (p) => {
     if (p.method === "thread/resume") {
       notify(a, "turn/completed", { turn: { id: "old", status: "completed" } });
@@ -984,4 +983,443 @@ test("history can confirm that a task with unknown state finished successfully",
   assert.equal(a.chat.messages[0].failure, undefined);
   assert.ok(!a.chat.failures.has("r"));
   assert.equal(a.chat.draft, "first");
+});
+
+const sampleModel = (id) => ({
+  id: "display-" + id,
+  model: id,
+  displayName: "Model " + id,
+  hidden: false,
+  defaultReasoningEffort: "low",
+  supportedReasoningEfforts: [
+    { reasoningEffort: "low" },
+    { reasoningEffort: "high" },
+  ],
+});
+function setupThread(id, overrides = {}) {
+  return {
+    thread: { id, cwd: "D:/src", status: { type: "idle" }, turns: [] },
+    cwd: "D:/src",
+    sandbox: { type: "readOnly" },
+    approvalPolicy: "on-request",
+    approvalsReviewer: "user",
+    ...overrides,
+  };
+}
+function replyOn(a, fn) {
+  const calls = [];
+  write = (p, key) => {
+    calls.push(p);
+    const result = fn(p, key);
+    if (result) a.receive({ id: p.id, result });
+  };
+  return calls;
+}
+
+test("on reconnect the visible model list is paged and scoped to the signed-in account", async () => {
+  const a = account(),
+    b = account("B"),
+    queries = [];
+  write = (p, key) => {
+    queries.push([key, p.method, p.params]);
+    const data = p.params.cursor
+      ? [sampleModel("A2"), sampleModel("A")]
+      : [
+          sampleModel(key),
+          { ...sampleModel("hidden"), hidden: true },
+          { model: "" },
+        ];
+    accounts.get(key).receive({
+      id: p.id,
+      result: {
+        data,
+        nextCursor: key === "A" && !p.params.cursor ? "next" : null,
+      },
+    });
+  };
+  await Promise.all([a.refreshModels(), b.refreshModels()]);
+  assert.deepEqual(
+    a.models.map((m) => m.id),
+    ["A", "A2"],
+  );
+  assert.deepEqual(
+    b.models.map((m) => m.id),
+    ["B"],
+  );
+  assert.ok(
+    queries.every(
+      ([, method, params]) =>
+        method === "model/list" && params.includeHidden === false,
+    ),
+  );
+  a.selectModel("A2");
+  assert.equal(a.chat.effort, "low");
+  a.selectEffort("high");
+  a.selectEffort("imaginary");
+  b.selectModel("A2");
+  assert.equal(b.chat.model, "");
+  a.fresh("D:/src", true);
+  assert.equal(a.chat.model, "A2");
+  assert.equal(a.chat.effort, "high");
+});
+
+test("thread setup and each turn use actual model slugs, allowing switches on one ID", async () => {
+  const a = account();
+  const calls = replyOn(
+    a,
+    (p) =>
+      ({
+        "model/list": { data: [sampleModel("first"), sampleModel("next")] },
+        "thread/start": setupThread("thread"),
+        "turn/start": { turn: { id: "running" } },
+        "thread/list": { data: [] },
+      })[p.method],
+  );
+  await a.refreshModels();
+  a.selectModel("first");
+  a.selectEffort("high");
+  a.fresh("D:/src", true);
+  a.chat.draft = "hello";
+  await a.send();
+  a.selectModel("next");
+  assert.equal(a.chat.model, "first");
+  notify(a, "turn/completed", { turn: { id: "running", status: "completed" } });
+  a.selectModel("next");
+  a.chat.draft = "second";
+  await a.send();
+  assert.equal(calls.filter((p) => p.method === "thread/start").length, 1);
+  assert.equal(
+    calls.find((p) => p.method === "thread/start").params.model,
+    "first",
+  );
+  assert.deepEqual(
+    calls
+      .filter((p) => p.method === "turn/start")
+      .map((p) => [p.params.threadId, p.params.model, p.params.effort]),
+    [
+      ["thread", "first", "high"],
+      ["thread", "next", "low"],
+    ],
+  );
+});
+
+test("an unavailable selection blocks submission until explicitly changed", async () => {
+  const a = account();
+  prepare(a, "keep");
+  let data = [sampleModel("original")];
+  const calls = replyOn(a, (p) =>
+    p.method === "model/list" ? { data } : { turn: { id: "t" } },
+  );
+  await a.refreshModels();
+  a.selectModel("original");
+  data = [sampleModel("other")];
+  await a.refreshModels();
+  await a.send();
+  assert.ok(a.sendBlocked && a.modelUnavailable);
+  assert.equal(a.chat.draft, "keep");
+  a.selectModel("");
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["model/list", "model/list", "turn/start"],
+  );
+  assert.deepEqual(calls.at(-1).params, {
+    threadId: "thread",
+    input: [{ type: "text", text: "keep" }],
+  });
+});
+
+test("catalog failure is recoverable, and late responses do not populate a disconnected account", async () => {
+  const a = account();
+  write = () => {
+    throw Error("offline");
+  };
+  await a.refreshModels();
+  assert.ok(a.modelsError && a.ready && !a.modelsLoading);
+  replyOn(a, () => ({ data: [sampleModel("ok")] }));
+  await a.refreshModels();
+  assert.equal(a.modelsError, "");
+  const read = a.refreshModels();
+  await a.close();
+  await read;
+  assert.deepEqual(a.models, []);
+});
+
+test("opening a historical chat after restart resumes its exact id without a duplicate", async () => {
+  for (let round = 0; round < 2; round++) {
+    const a = account();
+    const entry = { id: "old", name: "查看聊天并确认腾讯文档", cwd: "D:/src" };
+    const calls = replyOn(
+      a,
+      (p) =>
+        ({
+          "thread/read": {
+            thread: {
+              ...entry,
+              model: "existing",
+              reasoningEffort: "medium",
+              turns: [],
+            },
+          },
+          "model/list": { data: [sampleModel("override")] },
+          "thread/resume": setupThread("old"),
+          "turn/start": { turn: { id: "turn" } },
+        })[p.method],
+    );
+    await a.open(entry);
+    assert.equal(a.chat.savedModel, "existing");
+    if (round) {
+      await a.refreshModels();
+      a.selectModel("override");
+    }
+    a.chat.draft = "continue";
+    await a.send();
+    assert.deepEqual(
+      calls.filter((p) => p.method !== "model/list").map((p) => p.method),
+      ["thread/read", "thread/resume", "turn/start"],
+    );
+    for (const p of calls.slice(-2)) {
+      assert.equal(p.params.threadId, "old");
+      assert.equal(p.params.model, round ? "override" : undefined);
+    }
+    assert.equal(a.chat.id, "old");
+    assert.ok(!a.chat.forkNext);
+  }
+});
+
+test("a refused, busy, or mismatched resume never falls back to forking", async () => {
+  for (const result of [
+    null,
+    setupThread("other"),
+    setupThread("thread", { cwd: "D:/else" }),
+    setupThread("thread", {
+      thread: { id: "thread", status: { type: "active" } },
+    }),
+  ]) {
+    const a = account();
+    prepare(a, "recover");
+    a.chat.attached = false;
+    const calls = replyOn(a, () => {
+      if (!result) throw Error("busy");
+      return result;
+    });
+    await a.send();
+    assert.deepEqual(
+      calls.map((p) => p.method),
+      ["thread/resume"],
+    );
+    assert.equal(a.chat.id, "thread");
+    assert.ok(a.chat.sendError && !a.busy);
+    assert.equal(a.chat.draft, "recover");
+  }
+});
+
+test("choosing a copy forks once even on an attached chat and preserves the original", async () => {
+  const a = account();
+  prepare(a, "new branch");
+  a.chat.forkNext = true;
+  const calls = replyOn(a, (p) =>
+    p.method === "thread/fork" ? setupThread("copy") : { turn: { id: "turn" } },
+  );
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/fork", "turn/start"],
+  );
+  assert.equal(calls[0].params.threadId, "thread");
+  assert.equal(calls[1].params.threadId, "copy");
+  assert.equal(a.chat.forkNext, false);
+  assert.equal(a.cache.get("thread").id, "thread");
+  assert.equal(a.cache.get("thread").messages.length, 0);
+  assert.equal(title({ name: "同名" }), "同名");
+  assert.equal(title({ name: "同名", forkedFromId: "thread" }), "副本 · 同名");
+});
+
+test("a quota interruption after an explicit fork never duplicates that copy on retry", async () => {
+  const a = account();
+  prepare(a, "later");
+  a.chat.forkNext = true;
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/fork") {
+      a.usage.exhaust();
+      return setupThread("copy");
+    }
+    if (p.method === "thread/resume") return setupThread("copy");
+    return { turn: { id: "turn" } };
+  });
+  await a.send();
+  assert.equal(a.chat.id, "copy");
+  assert.ok(!a.chat.forkNext);
+  assert.equal(a.chat.draft, "later");
+  a.usage.update({ primary: { usedPercent: 50 } }, true, true);
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/fork", "thread/resume", "turn/start"],
+  );
+});
+
+test("native launch carries only the live account handle and thread, never prompt or credentials", async () => {
+  const b = account("b");
+  prepare(b, "private");
+  b.chat.writable = true;
+  const calls = [];
+  native = (cmd, args) => {
+    calls.push({ cmd, args });
+  };
+  await b.openNative();
+  assert.deepEqual(calls, [
+    {
+      cmd: "open_native",
+      args: { key: "b", epoch: "epoch-b", threadId: "thread" },
+    },
+  ]);
+  assert.equal(b.chat.draft, "private");
+  assert.ok(!b.chat.writable && !b.chat.attached);
+  b.busy = true;
+  b.turn = "run";
+  await b.openNative();
+  assert.equal(calls[1].args.threadId, null);
+  assert.equal(b.turn, "run");
+  b.ready = false;
+  await b.openNative();
+  assert.equal(calls.length, 2);
+});
+
+function mockLive(a, identity = "a@example.test") {
+  a.email = "a@example.test";
+  const events = [];
+  native = (cmd, args) => {
+    events.push([cmd, args]);
+    return true;
+  };
+  write = (p) => {
+    events.push([p.method, p.params]);
+    if (p.method === "initialized") return;
+    const result = {
+      initialize: {},
+      "account/read": { account: { type: "chatgpt", email: identity } },
+      "account/rateLimits/read": {
+        rateLimits: { primary: { usedPercent: 40 } },
+      },
+      "thread/start": setupThread("thread"),
+      "thread/resume": setupThread("thread", {
+        sandbox: {
+          type:
+            p.params.sandbox === "workspace-write"
+              ? "workspaceWrite"
+              : "readOnly",
+        },
+      }),
+      "windowsSandbox/readiness": { status: "ready" },
+      "turn/start": { turn: { id: "run", status: "completed" } },
+      "thread/list": { data: [] },
+    }[p.method];
+    a.receive({ id: p.id, result });
+  };
+  a.fresh("D:/src");
+  a.chat.draft = "first";
+  return events;
+}
+
+test("native handoff releases only the idle writer and rechecks the same identity first", async () => {
+  const a = account("a"),
+    b = account("b");
+  b.busy = true;
+  b.turn = "long";
+  const events = mockLive(a);
+  await a.send();
+  const first = a.epoch;
+  a.chat.draft = "next";
+  await a.openNative();
+  const cmds = events.map((e) => e[0]);
+  assert.ok(
+    cmds.indexOf("disconnect") > 0 &&
+      cmds.indexOf("connect") > cmds.indexOf("disconnect"),
+  );
+  assert.ok(cmds.indexOf("open_native") > cmds.indexOf("account/read"));
+  assert.notEqual(a.epoch, first);
+  assert.equal(a.chat.draft, "next");
+  assert.ok(b.ready && b.busy && b.turn === "long");
+  assert.equal(events.filter((e) => e[0] === "turn/start").length, 1);
+});
+
+test("a different identity after releasing the writer blocks native launch", async () => {
+  const a = account("a");
+  const events = mockLive(a, "other@example.test");
+  await a.send();
+  a.chat.draft = "keep";
+  await a.openNative();
+  assert.ok(!a.ready && a.identityConflict);
+  assert.ok(!events.some((e) => e[0] === "open_native"));
+  assert.equal(a.chat.draft, "keep");
+});
+
+test("switching permission reopens a loaded session under verified settings without duplicating it", async () => {
+  const a = account("a"),
+    events = mockLive(a);
+  await a.send();
+  for (const write of [true, false]) {
+    a.chat.attached = false;
+    a.chat.writable = write;
+    a.chat.draft = "more";
+    await a.send();
+    assert.equal(a.chat.id, "thread");
+    assert.equal(a.chat.sendError, "");
+  }
+  assert.deepEqual(
+    events.filter((e) => e[0] === "thread/resume").map((e) => e[1].sandbox),
+    ["workspace-write", "read-only"],
+  );
+  assert.equal(events.filter((e) => e[0] === "thread/start").length, 1);
+  assert.equal(events.filter((e) => e[0] === "turn/start").length, 3);
+});
+
+test("missing sandbox setup prevents a write request before any history is created", async () => {
+  for (const status of ["notConfigured", "updateRequired"]) {
+    const a = account();
+    a.fresh("D:/src");
+    a.chat.writable = true;
+    a.chat.draft = "private";
+    const calls = replyOn(a, () => ({ status }));
+    await a.send();
+    assert.deepEqual(
+      calls.map((p) => p.method),
+      ["windowsSandbox/readiness"],
+    );
+    assert.equal(a.chat.draft, "private");
+    assert.match(a.chat.sendError, /Windows 沙箱/);
+    assert.equal(a.chat.id, "");
+  }
+});
+
+test("the returned sandbox is checked even if readiness was positive", async () => {
+  const a = account();
+  a.fresh("D:/src");
+  a.chat.writable = true;
+  a.chat.draft = "private";
+  const calls = replyOn(a, (p) =>
+    p.method === "windowsSandbox/readiness"
+      ? { status: "ready" }
+      : setupThread("new"),
+  );
+  await a.send();
+  assert.equal(calls.length, 2);
+  assert.equal(a.chat.id, "");
+  assert.match(a.chat.sendError, /只读权限/);
+  assert.equal(a.chat.draft, "private");
+});
+
+test("another client's writer lock keeps the original ID and draft with an actionable warning", async () => {
+  const a = account();
+  prepare(a, "pending");
+  a.chat.attached = false;
+  const calls = replyOn(a, () => {
+    throw Error("thread test already has an active writer");
+  });
+  await a.send();
+  assert.equal(calls.length, 1);
+  assert.equal(a.chat.id, "thread");
+  assert.match(a.chat.sendError, /另一个窗口/);
+  assert.equal(a.chat.draft, "pending");
 });

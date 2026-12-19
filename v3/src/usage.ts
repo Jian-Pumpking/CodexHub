@@ -79,7 +79,12 @@ export function explain(error: unknown) {
   )
     return { quota: true, message: quotaMessage };
   let message: string;
-  if (/spendLimitExceeded|sessionBudgetExceeded|spend limit/i.test(key))
+  if (/already has an active writer|thread.*writer lock/i.test(key))
+    message =
+      "另一个窗口正在使用此会话。请先结束该窗口中的任务并退出占用会话的客户端，再刷新后重试。草稿已保留。";
+  else if (/no rollout found for thread|thread not found/i.test(key))
+    message = "未找到可恢复的会话记录，请刷新历史并核对当前账号。草稿已保留。";
+  else if (/spendLimitExceeded|sessionBudgetExceeded|spend limit/i.test(key))
     message = "本次任务或工作区的用量已达上限，请检查预算设置。";
   else if (/rate[_ ]?limit|too many requests|\b429\b/i.test(key))
     message = "请求过于频繁，请稍后重试。";

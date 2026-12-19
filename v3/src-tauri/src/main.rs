@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
+mod desktop;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -18,17 +19,23 @@ use tokio::{
 
 type Outbound = (Value, oneshot::Sender<()>);
 type Tx = mpsc::Sender<Outbound>;
+struct Active {
+    epoch: String,
+    tx: Tx,
+    home: PathBuf,
+    stopped: oneshot::Receiver<()>,
+}
 #[derive(Default)]
 struct Pool(Mutex<Registry>);
 #[derive(Default)]
 struct Registry {
-    active: HashMap<String, (String, Tx, PathBuf)>,
+    active: HashMap<String, Active>,
     login: Option<auth::Pending>,
     cancelled_ticket: Option<String>,
 }
 impl Registry {
     fn in_use(&self, path: &Path) -> bool {
-        self.active.values().any(|(_, _, home)| same(home, path))
+        self.active.values().any(|entry| same(&entry.home, path))
             || self
                 .login
                 .as_ref()
@@ -68,11 +75,30 @@ async fn folder() -> Option<String> {
 }
 
 #[tauri::command]
-fn disconnect(pool: State<Pool>, key: String, epoch: String) {
-    let mut state = pool.0.lock().unwrap();
-    if state.active.get(&key).is_some_and(|(e, _, _)| e == &epoch) {
-        state.active.remove(&key);
+async fn disconnect(pool: State<'_, Pool>, key: String, epoch: String) -> Result<(), String> {
+    let active = {
+        let mut state = pool.0.lock().unwrap();
+        if state
+            .active
+            .get(&key)
+            .is_none_or(|entry| entry.epoch != epoch)
+        {
+            return Ok(());
+        }
+        state.active.remove(&key)
+    };
+    if let Some(active) = active {
+        // An idle app-server retains its writer locks even after unsubscribe.
+        // Wait until it exits before another process opens the same thread.
+        drop(active.tx);
+        if !matches!(
+            timeout(Duration::from_secs(20), active.stopped).await,
+            Ok(Ok(()))
+        ) {
+            return Err("等待原会话释放超时，请稍后重新连接。".into());
+        }
     }
+    Ok(())
 }
 fn server(root: &Path) -> Result<Command, String> {
     let mut cmd = Command::new(locate()?);
@@ -111,6 +137,7 @@ async fn connect(
         return Ok(false);
     }
     let (tx, mut rx) = mpsc::channel::<Outbound>(64);
+    let (finished, stopped) = oneshot::channel();
     let mut child = {
         let mut state = pool.0.lock().unwrap();
         if state.in_use(&root) || state.active.contains_key(&key) {
@@ -119,9 +146,15 @@ async fn connect(
         let child = server(&root)?
             .spawn()
             .map_err(|_| "无法启动 Codex 服务，请检查客户端安装。")?;
-        state
-            .active
-            .insert(key.clone(), (epoch.clone(), tx, root.clone()));
+        state.active.insert(
+            key.clone(),
+            Active {
+                epoch: epoch.clone(),
+                tx,
+                home: root.clone(),
+                stopped,
+            },
+        );
         child
     };
     let mut input = child.stdin.take().unwrap();
@@ -166,7 +199,14 @@ async fn connect(
                 }
             }
         }
-        let _ = child.kill().await;
+        drop(input);
+        if !matches!(
+            timeout(Duration::from_millis(700), child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            let _ = child.kill().await;
+        }
+        let _ = finished.send(());
         emit(json!({"method":"hub/disconnected","params":{"reason":reason}}));
     });
     Ok(true)
@@ -233,6 +273,103 @@ mod tests {
     }
 }
 
+fn valid_options(params: &Value, fields: &[&str]) -> bool {
+    params
+        .as_object()
+        .is_some_and(|p| p.keys().all(|k| fields.contains(&k.as_str())))
+        && ["model", "effort"].iter().all(|name| {
+            params.get(*name).is_none_or(|v| {
+                v.as_str().is_some_and(|s| {
+                    !s.trim().is_empty() && s.len() <= 256 && !s.contains(char::is_control)
+                })
+            })
+        })
+}
+
+fn allowed_request(data: &Value) -> bool {
+    let params = &data["params"];
+    match data["method"].as_str() {
+        Some(
+            "initialize"
+            | "initialized"
+            | "account/read"
+            | "account/rateLimits/read"
+            | "thread/read"
+            | "turn/interrupt",
+        ) => true,
+        Some("thread/list") => params["currentAccountOnly"] == true,
+        Some("windowsSandbox/readiness") => valid_options(params, &[]),
+        Some("model/list") => {
+            valid_options(params, &["includeHidden", "cursor", "limit"])
+                && params["includeHidden"] == false
+        }
+        Some("thread/start" | "thread/fork" | "thread/resume") => {
+            valid_options(
+                params,
+                &[
+                    "threadId",
+                    "cwd",
+                    "sandbox",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                    "model",
+                ],
+            ) && matches!(
+                params["sandbox"].as_str(),
+                Some("read-only" | "workspace-write")
+            ) && params["approvalPolicy"] == "on-request"
+                && params["approvalsReviewer"] == "user"
+        }
+        Some("turn/start") => {
+            valid_options(params, &["threadId", "input", "model", "effort"])
+                && params["threadId"].is_string()
+                && params["input"].is_array()
+        }
+        None => {
+            data.get("id").is_some()
+                && (data.get("result").is_some() || data.get("error").is_some())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    #[test]
+    fn selection_keeps_sandbox_and_identity_guards() {
+        assert!(allowed_request(
+            &json!({"method":"model/list","params":{"limit":80,"includeHidden":false,"cursor":"next"}})
+        ));
+        assert!(!allowed_request(
+            &json!({"method":"model/list","params":{"includeHidden":true}})
+        ));
+        assert!(!allowed_request(
+            &json!({"method":"thread/list","params":{"currentAccountOnly":false}})
+        ));
+        let mut resume = json!({"method":"thread/resume","params":{"threadId":"same","model":"example","cwd":"D:/work","sandbox":"read-only","approvalPolicy":"on-request","approvalsReviewer":"user"}});
+        assert!(allowed_request(&resume));
+        resume["params"]["config"] = json!({});
+        assert!(!allowed_request(&resume));
+    }
+    #[test]
+    fn only_turn_model_and_effort_can_override_defaults() {
+        let start = json!({"method":"turn/start","params":{"threadId":"same","input":[],"model":"test","effort":"high"}});
+        assert!(allowed_request(&start));
+        for (key, value) in [
+            ("sandboxPolicy", json!("dangerFullAccess")),
+            ("approvalPolicy", json!("never")),
+            ("cwd", json!("C:/")),
+            ("model", json!(null)),
+            ("effort", json!({})),
+        ] {
+            let mut invalid = start.clone();
+            invalid["params"][key] = value;
+            assert!(!allowed_request(&invalid));
+        }
+    }
+}
+
 #[tauri::command]
 async fn packet(
     pool: State<'_, Pool>,
@@ -246,32 +383,11 @@ async fn packet(
         .unwrap()
         .active
         .get(&key)
-        .filter(|(e, _, _)| e == &epoch)
-        .map(|(_, tx, _)| tx.clone())
+        .filter(|entry| entry.epoch == epoch)
+        .map(|entry| entry.tx.clone())
         .ok_or("连接已失效")?;
-    match data["method"].as_str() {
-        Some(
-            "initialize"
-            | "initialized"
-            | "account/read"
-            | "account/rateLimits/read"
-            | "thread/list"
-            | "thread/read"
-            | "turn/interrupt",
-        ) => {}
-        Some("thread/start" | "thread/fork" | "thread/resume")
-            if matches!(
-                data["params"]["sandbox"].as_str(),
-                Some("read-only" | "workspace-write")
-            ) && data["params"]["approvalPolicy"] == "on-request"
-                && data["params"]["approvalsReviewer"] == "user" => {}
-        Some("turn/start")
-            if data["params"]
-                .as_object()
-                .is_some_and(|p| p.keys().all(|k| k == "input" || k == "threadId")) => {}
-        None if data.get("id").is_some()
-            && (data.get("result").is_some() || data.get("error").is_some()) => {}
-        _ => return Err("不支持该请求".into()),
+    if !allowed_request(&data) {
+        return Err("不支持该请求".into());
     }
     let (written, receipt) = oneshot::channel();
     tx.try_send((data, written))
@@ -322,6 +438,7 @@ fn main() {
             folder,
             packet,
             memory_mode,
+            desktop::open_native,
             auth::sign_in,
             auth::cancel_sign_in,
             auth::check_import,

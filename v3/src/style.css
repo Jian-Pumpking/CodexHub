@@ -891,3 +891,124 @@ progress::-webkit-progress-value {
   color: var(--muted);
   font-size: 13px;
 }
+header .nativeButton {
+  color: var(--accent);
+  background: var(--soft);
+  gap: 6px;
+  flex-shrink: 0;
+}
+header .nativeButton:hover {
+  background: var(--hover);
+}
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  padding: 5px 16px;
+  color: var(--accent);
+  background: var(--soft);
+}
+.notice span {
+  white-space: normal;
+  flex: 1;
+}
+.notice button {
+  flex-shrink: 0;
+  padding: 5px 6px;
+}
+.composerTools {
+  gap: 5px;
+}
+.composerTools .chooseDir {
+  max-width: 28%;
+  min-width: 76px;
+  gap: 5px;
+  padding: 8px;
+}
+.composerTools label {
+  gap: 5px;
+  min-width: 0;
+  padding: 6px;
+  border-radius: 8px;
+}
+.composerTools label:hover,
+.sendHint label:hover {
+  color: var(--accent);
+  background: var(--side);
+}
+.composerTools .models {
+  flex: 0 1 200px;
+  color: var(--ink);
+  background: var(--side);
+}
+.composerTools .permissions,
+.composerTools .effort,
+.composerTools .primary {
+  flex-shrink: 0;
+}
+.composerTools .effort {
+  max-width: 104px;
+}
+.composerTools select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.models select {
+  width: 100%;
+}
+.sendHint {
+  min-height: 25px;
+  margin-top: 6px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sendHint label {
+  gap: 4px;
+  border-radius: 6px;
+  padding: 3px 6px;
+  color: var(--accent);
+}
+.sendHint svg {
+  width: 14px;
+  height: 14px;
+}
+.sendHint .forkSelected {
+  font-weight: 600;
+  background: var(--soft);
+}
+.composerTools select:focus-visible,
+.sendHint select:focus-visible {
+  outline: 2px solid var(--accent);
+  border-radius: 5px;
+}
+@media (max-width: 1080px) {
+  .composerTools .chooseDir {
+    max-width: 19%;
+  }
+  .composerTools .permissions svg,
+  .composerTools .chooseDir svg:last-child {
+    display: none;
+  }
+  .composerTools .models {
+    flex-basis: 164px;
+  }
+  .composerTools label {
+    padding-inline: 3px;
+  }
+  .workspace header {
+    gap: 5px;
+    padding-inline: 10px;
+  }
+  .workspace header > span {
+    max-width: 16%;
+  }
+  .workspace header > button:last-child {
+    max-width: 26%;
+  }
+}

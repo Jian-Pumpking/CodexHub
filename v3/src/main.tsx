@@ -24,6 +24,9 @@ import {
   Search,
   RefreshCw,
   ShieldCheck,
+  Cpu,
+  GitFork,
+  AppWindow,
   Copy,
   Moon,
   Sun,
@@ -241,6 +244,96 @@ function watchIdle() {
     setMode(false);
   };
 }
+const effortNames: Record<string, string> = {
+  none: "无",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+  ultra: "超高",
+  persistent: "持续",
+};
+const effortName = (level: string) =>
+  Object.hasOwn(effortNames, level) ? effortNames[level] : level;
+function ModelPicker({ account: a }: { account: Account }) {
+  const c = a.chat,
+    model = a.activeModel,
+    defaultModel = a.models.find((m) => m.isDefault);
+  const implicit = c.id
+    ? c.savedModel
+      ? "沿用 · " + c.savedModel
+      : "沿用会话"
+    : "默认模型";
+  const disabled = a.busy || a.modelsLoading;
+  const stale = c.model && !model;
+  return (
+    <>
+      <label
+        className="models"
+        title={
+          c.model ||
+          (c.id
+            ? implicit
+            : "跟随 Codex 配置" +
+              (defaultModel ? " · 推荐 " + defaultModel.label : ""))
+        }
+      >
+        <Cpu />
+        <select
+          aria-label="选择模型"
+          value={c.model}
+          disabled={disabled}
+          onChange={(e) => a.selectModel(e.target.value)}
+        >
+          <option value="">{a.modelsLoading ? "加载模型…" : implicit}</option>
+          {stale && (
+            <option value={c.model} disabled>
+              {c.model}（不可用）
+            </option>
+          )}
+          {a.models.map((m) => (
+            <option value={m.id} key={m.id}>
+              {m.label}
+              {m.isDefault ? " · 推荐" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      {model && model.efforts.length > 0 && (
+        <label className="effort" title="推理强度">
+          <select
+            aria-label="推理强度"
+            disabled={disabled}
+            value={c.effort}
+            onChange={(e) => a.selectEffort(e.target.value)}
+          >
+            {!c.model || !model.recommended ? (
+              <option value="">
+                {c.savedEffort
+                  ? "沿用 · " + effortName(c.savedEffort)
+                  : "默认强度"}
+              </option>
+            ) : null}
+            {c.effort && !model.efforts.includes(c.effort) && (
+              <option disabled value={c.effort}>
+                不可用
+              </option>
+            )}
+            {model.efforts.map((e) => (
+              <option value={e} key={e}>
+                {effortName(e)}
+                {e === model.recommended ? " · 默认" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </>
+  );
+}
+
 function App() {
   const [, update] = useState(0),
     [key, select] = useState(profiles[0].key);
@@ -704,11 +797,58 @@ function App() {
               查看改动
             </button>
           )}
+          <button
+            className="nativeButton"
+            disabled={!a.ready || a.nativeOpening || (a.busy && !a.turn)}
+            title={
+              !a.ready
+                ? "请先连接账号"
+                : a.busy
+                  ? "任务进行中，仅打开原生窗口"
+                  : "使用当前账号打开原生 Codex 窗口，可在其中使用 Dot"
+            }
+            onClick={() => void a.openNative()}
+          >
+            {a.nativeOpening ? (
+              <LoaderCircle className="spin" />
+            ) : (
+              <AppWindow />
+            )}{" "}
+            原生窗口
+          </button>
           <button onClick={overview}>
             <i className={a.ready ? "online" : ""} />
             {a.profile.name} · {status(a)}
           </button>
         </header>
+        {a.nativeThread !== null &&
+          (!a.nativeThread || c.id === a.nativeThread) && (
+            <div className="notice" role="status">
+              <span>
+                已请求打开原生窗口，请核对账号。
+                {a.nativeThread
+                  ? "请勿在两边同时发送，返回后可刷新会话。"
+                  : "如需使用 Dot，请在原生窗口操作。"}
+              </span>
+              {a.nativeThread && (
+                <button
+                  disabled={a.busy}
+                  onClick={() => void a.reloadCurrent()}
+                >
+                  刷新会话
+                </button>
+              )}
+              <button
+                aria-label="关闭原生窗口提示"
+                onClick={() => {
+                  a.nativeThread = null;
+                  changed();
+                }}
+              >
+                <X />
+              </button>
+            </div>
+          )}
         {(a.error || c.sendError) && (
           <div className="error">
             {a.error || c.sendError}
@@ -938,6 +1078,21 @@ function App() {
                 {a.doing}
               </div>
             )}
+            {!a.modelsLoading && (a.modelsError || a.modelUnavailable) && (
+              <div role="status" className="quotaAlert">
+                <span>
+                  {a.modelUnavailable
+                    ? "所选模型或推理强度已不可用，请重新选择。"
+                    : a.modelsError + " 仍可使用默认配置。"}
+                </span>
+                <button
+                  disabled={a.busy}
+                  onClick={() => void a.refreshModels()}
+                >
+                  刷新模型
+                </button>
+              </div>
+            )}
             <div className="composer">
               <textarea
                 ref={input}
@@ -967,15 +1122,24 @@ function App() {
                   }
                 }}
               />
-              <div className="tools">
-                <button disabled={a.busy} title={c.dir} onClick={choose}>
+              <div className="tools composerTools">
+                <button
+                  className="chooseDir"
+                  disabled={a.busy}
+                  title={c.dir}
+                  onClick={choose}
+                >
                   <FolderOpen />
                   <span>{base(c.dir) || "选择项目"}</span>
                   <ChevronDown />
                 </button>
-                <label>
+                <label
+                  className="permissions"
+                  title="项目可写允许 Codex 修改项目文件，仍需按提示审批"
+                >
                   <ShieldCheck />
                   <select
+                    aria-label="项目权限"
                     disabled={a.busy}
                     value={c.writable ? "write" : "read"}
                     onChange={(e) => {
@@ -988,6 +1152,7 @@ function App() {
                     <option value="write">项目可写</option>
                   </select>
                 </label>
+                <ModelPicker account={a} />
                 <div className="grow" />
                 {a.busy ? (
                   <button
@@ -1007,7 +1172,11 @@ function App() {
                         ? "额度已用完"
                         : a.quotaChecking
                           ? "正在确认额度"
-                          : "发送"
+                          : a.modelUnavailable
+                            ? "请重新选择模型"
+                            : c.forkNext
+                              ? "创建副本并发送"
+                              : "发送"
                     }
                     onClick={() => (c.dir ? a.send() : choose())}
                   >
@@ -1016,13 +1185,34 @@ function App() {
                 )}
               </div>
             </div>
-            <small>
-              {a.turn
-                ? "当前任务进行中 · 草稿不会自动发送"
-                : c.id && !c.owned
-                  ? "首次发送会创建会话副本，仍使用原项目目录"
-                  : "Enter 发送 · Shift + Enter 换行"}
-            </small>
+            <div className="sendHint">
+              {c.id && !a.busy && (
+                <label
+                  className={c.forkNext ? "forkSelected" : ""}
+                  title="创建副本会新增一条会话记录，项目目录保持不变"
+                >
+                  <GitFork />
+                  <select
+                    aria-label="续聊方式"
+                    value={c.forkNext ? "fork" : "resume"}
+                    onChange={(e) => {
+                      c.forkNext = e.target.value === "fork";
+                      changed();
+                    }}
+                  >
+                    <option value="resume">继续原会话</option>
+                    <option value="fork">创建副本</option>
+                  </select>
+                </label>
+              )}
+              <span>
+                {a.turn
+                  ? "当前任务进行中 · 草稿不会自动发送"
+                  : c.forkNext
+                    ? "发送时会新增一条会话记录"
+                    : "Enter 发送 · Shift + Enter 换行"}
+              </span>
+            </div>
           </footer>
         )}
       </div>

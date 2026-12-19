@@ -362,11 +362,12 @@ mod tests {
         let mut state = crate::Registry::default();
         state.active.insert(
             "a".into(),
-            (
-                "epoch".into(),
-                tokio::sync::mpsc::channel(1).0,
-                root.clone(),
-            ),
+            crate::Active {
+                epoch: "epoch".into(),
+                tx: tokio::sync::mpsc::channel(1).0,
+                home: root.clone(),
+                stopped: oneshot::channel().1,
+            },
         );
         assert!(state.in_use(&root.join("src").join("..")));
         assert!(!state.in_use(&root.join("src")));
