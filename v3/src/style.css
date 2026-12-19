@@ -609,3 +609,53 @@ th {
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
 }
+.streaming {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.quota {
+  gap: 6px;
+  padding-right: 0;
+}
+.quota button {
+  padding: 5px;
+  margin-left: auto;
+}
+.quota svg {
+  width: 14px;
+  height: 14px;
+}
+.earlier {
+  margin: 0 auto 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.failure,
+.quotaAlert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  margin: 6px 0;
+  color: #a14624;
+  background: #fff5eb;
+  padding: 5px 10px;
+  border-radius: 10px;
+}
+.dark .failure,
+.dark .quotaAlert {
+  background: #3a2c26;
+  color: #ffbf94;
+}
+.failure span,
+.quotaAlert span {
+  white-space: normal;
+  color: inherit;
+  flex: 1;
+}
+.failure button,
+.quotaAlert button {
+  padding: 5px 8px;
+  font-weight: 600;
+  flex-shrink: 0;
+}

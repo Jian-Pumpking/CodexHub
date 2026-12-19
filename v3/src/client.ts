@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import { Usage, explain, quotaMessage } from "./usage.ts";
 export type Profile = { key: string; name: string; home: string };
 type Packet = Record<string, any>;
 export type Entry = {
@@ -10,9 +11,23 @@ export type Entry = {
   preview?: string;
   updatedAt: number;
 };
-export type Message = { role: "user" | "assistant"; text: string; id?: string };
+export type Message = {
+  role: "user" | "assistant";
+  text: string;
+  id?: string;
+  failure?: string;
+  streaming?: boolean;
+};
 export const updates = new EventTarget();
 export const changed = () => updates.dispatchEvent(new Event("update"));
+let streamTimer: number | undefined;
+function streamChanged() {
+  if (streamTimer !== undefined) return;
+  streamTimer = window.setTimeout(() => {
+    streamTimer = undefined;
+    changed();
+  }, 80);
+}
 export const pick = () => invoke<string | null>("folder");
 export const base = (dir: string) =>
   dir.split(/[\\/]/).filter(Boolean).pop() || dir;
@@ -31,6 +46,8 @@ export class Conversation {
   attached = false;
   owned = false;
   diff = "";
+  sendError = "";
+  failures = new Map<string, string>();
   messages: Message[] = [];
   constructor(public dir: string) {}
 }
@@ -56,7 +73,20 @@ export class Account {
   doing = "";
   turn = "";
   unread = false;
-  quota?: number;
+  readonly usage = new Usage();
+  quotaChecking = false;
+  quotaError = "";
+  private submitted?: Message;
+  private turnError?: Packet;
+  get quota() {
+    return this.usage.remaining;
+  }
+  get quotaBlocked() {
+    return this.usage.blocked;
+  }
+  get sendBlocked() {
+    return this.quotaBlocked || this.quotaChecking;
+  }
   list: Entry[] = [];
   cursor = "";
   loading = false;
@@ -93,7 +123,7 @@ export class Account {
         this.calls.set(id, { resolve, reject });
         timer = window.setTimeout(
           () => reject(Error(method + " 超时，请刷新历史核对结果")),
-          60000,
+          method === "account/rateLimits/read" ? 12000 : 60000,
         );
         this.write({ id, method, params }).catch(reject);
       });
@@ -111,7 +141,10 @@ export class Account {
     this.turn = this.doing = "";
     this.clearApprovals();
     this.error = reason;
-    this.quota = undefined;
+    this.quotaChecking = false;
+    this.quotaError = "";
+    this.submitted = this.turnError = undefined;
+    for (const m of this.chat.messages) m.streaming = false;
     for (const c of new Set([this.chat, ...this.cache.values()])) {
       c.attached = false;
       c.writable = false;
@@ -160,19 +193,44 @@ export class Account {
       this.ready = true;
       this.status = "已连接";
       this.busy = false;
-      changed();
+      const check = this.refreshQuota();
       void this.refresh();
-      void this.rpc("account/rateLimits/read")
-        .then((r) => this.limits(r.rateLimits))
-        .catch(() => {});
+      await check;
     } catch (e) {
-      if (this.epoch === epoch) await this.close(String(e));
+      if (this.epoch === epoch) await this.close(explain(e).message);
     }
   }
-  limits(q: Packet) {
-    if (q?.primary) {
-      this.quota = Math.max(0, 100 - q.primary.usedPercent);
-      changed();
+  async refreshQuota() {
+    if (!this.ready || this.quotaChecking) return;
+    const epoch = this.epoch,
+      revision = this.usage.revision;
+    this.quotaChecking = true;
+    this.quotaError = "";
+    changed();
+    try {
+      const r = await this.rpc("account/rateLimits/read");
+      if (this.epoch !== epoch) return;
+      const snapshot = r.rateLimitsByLimitId?.codex ?? r.rateLimits;
+      this.usage.update(
+        snapshot,
+        r.ordinaryUsageAllowed,
+        this.usage.revision === revision,
+      );
+    } catch {
+      if (this.epoch === epoch) this.quotaError = "额度读取失败，请刷新额度。";
+    } finally {
+      if (this.epoch === epoch) {
+        this.quotaChecking = false;
+        changed();
+      }
+    }
+  }
+  releaseIdle() {
+    for (const c of this.cache.values()) {
+      if (c === this.chat) continue;
+      // open() reloads history. Keep drafts, failure labels and ownership.
+      if (c.messages.length) c.messages = [];
+      c.diff = "";
     }
   }
   async refresh(more = false) {
@@ -195,7 +253,8 @@ export class Account {
       ];
       this.cursor = r.nextCursor || "";
     } catch (e) {
-      if (epoch === this.epoch) this.error = String(e);
+      if (epoch === this.epoch)
+        this.error = "会话列表加载失败。" + explain(e).message;
     } finally {
       if (epoch === this.epoch) {
         this.loading = false;
@@ -242,7 +301,10 @@ export class Account {
       c.attached = false;
       c.writable = false;
       c.messages = [];
-      for (const t of thread.turns || [])
+      for (const t of thread.turns || []) {
+        const failure =
+          c.failures.get(t.id) ??
+          (t.status === "failed" ? explain(t.error).message : undefined);
         for (const item of t.items || []) {
           if (item.type === "agentMessage")
             c.messages.push({
@@ -253,15 +315,18 @@ export class Account {
           if (item.type === "userMessage")
             c.messages.push({
               role: "user",
+              failure,
               text: item.content
                 .map((v: Packet) => (v.type === "text" ? v.text : "[附件]"))
                 .join("\n"),
             });
         }
+      }
       this.cache.set(e.id, c);
       this.chat = c;
     } catch (err) {
-      if (epoch === this.epoch) this.error = String(err);
+      if (epoch === this.epoch)
+        this.error = "打开会话失败。" + explain(err).message;
     } finally {
       if (epoch === this.epoch) {
         this.busy = false;
@@ -273,12 +338,15 @@ export class Account {
   async send() {
     const c = this.chat,
       text = c.draft;
-    if (!text.trim() || !this.ready || this.busy || !c.dir) return;
+    if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
+      return;
     const epoch = this.epoch;
     this.busy = true;
     this.doing = "准备会话";
     this.error = "";
     c.diff = "";
+    c.sendError = "";
+    this.turnError = undefined;
     changed();
     let pending: Message | undefined;
     try {
@@ -295,6 +363,7 @@ export class Account {
           approvalsReviewer: "user",
           ...(c.id ? { threadId: c.id } : {}),
         });
+        if (this.epoch !== epoch) return;
         const id = r.thread?.id;
         if (
           !id ||
@@ -313,6 +382,7 @@ export class Account {
           const original = Object.assign(new Conversation(c.dir), c, {
             draft: "",
             messages: [...c.messages],
+            failures: new Map(c.failures),
             writable: false,
           });
           this.cache.set(c.id, original);
@@ -322,8 +392,13 @@ export class Account {
         c.attached = c.owned = true;
         this.cache.set(id, c);
       }
+      if (this.epoch !== epoch) return;
+      if (this.sendBlocked)
+        throw Error(
+          this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
+        );
       this.doing = "正在发送";
-      pending = { role: "user", text };
+      pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
       changed();
@@ -331,7 +406,12 @@ export class Account {
         threadId: c.id,
         input: [{ type: "text", text }],
       });
+      if (this.epoch !== epoch || this.submitted !== pending) return;
       if (!r.turn?.id) throw Error("未收到运行标识");
+      if (r.turn.status === "failed") {
+        this.finish(r.turn);
+        return;
+      }
       if (this.busy && !this.turn) {
         this.turn = r.turn.id;
         this.doing = "思考中";
@@ -346,9 +426,12 @@ export class Account {
         c.messages = c.messages.filter((m) => m !== pending);
         c.draft = text;
       }
-      if (epoch === this.epoch) {
-        this.error = String(e);
+      if (epoch === this.epoch && (!pending || this.submitted === pending)) {
+        const failure = explain(e);
+        if (failure.quota) this.usage.exhaust();
+        c.sendError = failure.message;
         if (!this.turn) {
+          this.submitted = undefined;
           this.busy = false;
           this.doing = "";
           c.attached = false;
@@ -358,6 +441,27 @@ export class Account {
       changed();
     }
   }
+  private finish(turn: Packet) {
+    const c = this.chat,
+      sent = this.submitted;
+    if (turn.status === "failed") {
+      const failure = explain(this.turnError ?? turn.error);
+      if (failure.quota) this.usage.exhaust();
+      if (sent) {
+        sent.failure = failure.message;
+        if (turn.id) c.failures.set(turn.id, failure.message);
+        if (!c.draft) c.draft = sent.text;
+      } else c.sendError = failure.message;
+    }
+    if (turn.status === "interrupted") this.error = "已停止";
+    for (const m of c.messages) m.streaming = false;
+    this.submitted = this.turnError = undefined;
+    this.turn = this.doing = "";
+    this.busy = false;
+    this.clearApprovals();
+    this.unread = true;
+    void this.refresh();
+  }
   async stop() {
     if (!this.turn) return;
     try {
@@ -366,7 +470,7 @@ export class Account {
         turnId: this.turn,
       });
     } catch (e) {
-      this.error = String(e);
+      this.error = "停止任务失败。" + explain(e).message;
       changed();
     }
   }
@@ -397,7 +501,8 @@ export class Account {
     } catch (e) {
       if (this.deciding === req) {
         this.deciding = undefined;
-        this.approvalError = "审批回复未送达，请重新选择。 " + String(e);
+        this.approvalError =
+          "审批回复未送达，请重新选择。 " + explain(e).message;
       }
     } finally {
       changed();
@@ -408,7 +513,14 @@ export class Account {
       c = this.chat;
     if (!m.method) {
       const call = this.calls.get(m.id);
-      if (m.error) call?.reject(Error(m.error.message));
+      if (m.error)
+        call?.reject(
+          Object.assign(Error(m.error.message), {
+            data: m.error.data,
+            code: m.error.code,
+            codexErrorInfo: m.error.codexErrorInfo,
+          }),
+        );
       else call?.resolve(m.result);
       return;
     }
@@ -417,7 +529,13 @@ export class Account {
       return;
     }
     if (m.method === "account/rateLimits/updated") {
-      this.limits(p.rateLimits);
+      if (
+        !this.ready ||
+        (p.rateLimits?.limitId && p.rateLimits.limitId !== "codex")
+      )
+        return;
+      this.usage.update(p.rateLimits);
+      changed();
       return;
     }
     if (m.method === "serverRequest/resolved" && p.threadId === c.id) {
@@ -454,6 +572,12 @@ export class Account {
     const turn = p.turnId || p.turn?.id;
     if (this.turn && turn && this.turn !== turn) return;
     switch (m.method) {
+      case "error":
+        if (!p.willRetry) {
+          this.turnError = p.error;
+          if (explain(p.error).quota) this.usage.exhaust();
+        }
+        break;
       case "turn/started":
         this.turn = turn;
         this.doing = "思考中";
@@ -475,26 +599,23 @@ export class Account {
       case "item/completed": {
         if (p.item && p.item.type !== "agentMessage") return;
         const id = p.itemId || p.item?.id;
-        let line = c.messages
-          .slice()
-          .reverse()
-          .find((x) => x.role === "assistant" && x.id === id);
+        let line = c.messages.at(-1);
+        if (line?.role !== "assistant" || line.id !== id)
+          line = c.messages.find((x) => x.role === "assistant" && x.id === id);
         if (!line) {
           line = { role: "assistant", id, text: "" };
           c.messages.push(line);
         }
         line.text = p.item?.text ?? line.text + p.delta;
+        line.streaming = m.method === "item/agentMessage/delta";
+        if (line.streaming) {
+          streamChanged();
+          return;
+        }
         break;
       }
       case "turn/completed":
-        this.turn = this.doing = "";
-        this.busy = false;
-        this.clearApprovals();
-        this.unread = true;
-        if (p.turn.status === "failed")
-          this.error = p.turn.error?.message || "任务失败";
-        if (p.turn.status === "interrupted") this.error = "已停止";
-        void this.refresh();
+        this.finish(p.turn);
         break;
       default:
         return;

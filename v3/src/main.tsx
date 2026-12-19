@@ -1,5 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useState, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  useLayoutEffect,
+} from "react";
 import { createRoot } from "react-dom/client";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
@@ -68,7 +76,9 @@ function Logo() {
     </svg>
   );
 }
-function Bubble({ m }: { m: Message }) {
+const Bubble = memo(function Bubble(
+  m: Message & { restore: (text: string) => void; disabled: boolean },
+) {
   const [copied, set] = useState(false);
   return (
     <article className={m.role}>
@@ -78,8 +88,8 @@ function Bubble({ m }: { m: Message }) {
           Codex
         </b>
       )}
-      <section>
-        {m.role === "assistant" ? (
+      <section className={m.streaming ? "streaming" : undefined}>
+        {m.role === "assistant" && !m.streaming ? (
           <Markdown
             remarkPlugins={[gfm]}
             components={{
@@ -97,6 +107,14 @@ function Bubble({ m }: { m: Message }) {
           m.text
         )}
       </section>
+      {m.failure && (
+        <div className="failure" role="status">
+          <span>{m.failure}</span>
+          <button disabled={m.disabled} onClick={() => m.restore(m.text)}>
+            重新编辑
+          </button>
+        </div>
+      )}
       <button
         title="复制消息"
         onClick={async () => {
@@ -109,6 +127,43 @@ function Bubble({ m }: { m: Message }) {
       </button>
     </article>
   );
+});
+
+// Leave both Codex processes alive. Only idle UI resources may be released.
+function watchIdle() {
+  let idle = false,
+    lastActivity = Date.now();
+  const setMode = (value: boolean) => {
+    if (value === idle) return;
+    idle = value;
+    void invoke("memory_mode", { low: value }).catch(() => {});
+  };
+  const active = () => {
+    lastActivity = Date.now();
+    setMode(false);
+  };
+  const poll = () => {
+    if (Date.now() - lastActivity < 120000) return;
+    const clients = [...accounts.values()];
+    for (const client of clients) client.releaseIdle();
+    if (!document.hasFocus() || document.hidden)
+      setMode(!clients.some((client) => client.busy || client.approval.length));
+  };
+  const wakeIfWorking = () => {
+    if (idle && [...accounts.values()].some((client) => client.busy)) active();
+  };
+  const events = ["focus", "keydown", "pointerdown", "wheel", "pointermove"];
+  events.forEach((name) =>
+    window.addEventListener(name, active, { passive: true }),
+  );
+  updates.addEventListener("update", wakeIfWorking);
+  const timer = window.setInterval(poll, 15000);
+  return () => {
+    window.clearInterval(timer);
+    events.forEach((name) => window.removeEventListener(name, active));
+    updates.removeEventListener("update", wakeIfWorking);
+    setMode(false);
+  };
 }
 function App() {
   const [, update] = useState(0),
@@ -122,8 +177,42 @@ function App() {
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
   const [collapsed, fold] = useState<string[]>([]),
     [jump, setJump] = useState(false);
+  const [pages, setPages] = useState({ chat: c, count: 60 });
+  const start = Math.max(
+    0,
+    c.messages.length - (pages.chat === c ? pages.count : 60),
+  );
+  const scrollAnchor = useRef<number | null>(null);
   const log = useRef<HTMLDivElement>(null),
     input = useRef<HTMLTextAreaElement>(null);
+  const restore = useCallback(
+    (text: string) => {
+      if (a.busy || a.chat !== c) return;
+      if (
+        c.draft &&
+        c.draft !== text &&
+        !confirm("用这条提问替换输入框中的草稿？")
+      )
+        return;
+      c.draft = text;
+      changed();
+      input.current?.focus();
+    },
+    [a, c],
+  );
+  useEffect(watchIdle, []);
+  useLayoutEffect(() => {
+    if (scrollAnchor.current !== null && log.current)
+      log.current.scrollTop = log.current.scrollHeight - scrollAnchor.current;
+    scrollAnchor.current = null;
+  }, [pages]);
+  useEffect(() => {
+    if (!a.ready || !a.quotaBlocked || !a.usage.resetAt) return;
+    const delay = a.usage.resetAt * 1000 - Date.now();
+    if (delay <= 0 || delay > 2147400000) return;
+    const handle = window.setTimeout(() => void a.refreshQuota(), delay + 2000);
+    return () => window.clearTimeout(handle);
+  }, [a, a.ready, a.quotaBlocked, a.usage.resetAt]);
   useEffect(() => {
     const render = () => update((n) => n + 1);
     const win = getCurrentWindow();
@@ -145,9 +234,11 @@ function App() {
   }, []);
   useEffect(() => {
     a.unread = false;
+  }, [a, a.unread]);
+  useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
     setJump(false);
-  }, [a, c, c.messages, a.unread]);
+  }, [a, c, c.messages]);
   useEffect(() => {
     if (!jump && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [c.messages.length, c.messages.at(-1)?.text]);
@@ -225,7 +316,9 @@ function App() {
   }
   const approval = a.approval[0];
   const status = (v: Account) =>
-    v.approval.length ? "待审批" : v.doing || v.status;
+    v.approval.length
+      ? "待审批"
+      : v.doing || (v.ready && v.quotaBlocked ? "额度已用完" : v.status);
   return (
     <main className={dark ? "dark" : ""}>
       <nav>
@@ -291,6 +384,14 @@ function App() {
                   剩余 {a.quota}%
                 </>
               )}
+              <button
+                title="刷新额度"
+                aria-label="刷新额度"
+                disabled={a.quotaChecking}
+                onClick={() => a.refreshQuota()}
+              >
+                <RefreshCw className={a.quotaChecking ? "spin" : ""} />
+              </button>
             </div>
           )}
           <button
@@ -434,12 +535,13 @@ function App() {
             {a.profile.name} · {status(a)}
           </button>
         </header>
-        {a.error && (
+        {(a.error || c.sendError) && (
           <div className="error">
-            {a.error}
+            {a.error || c.sendError}
             <button
               onClick={() => {
-                a.error = "";
+                if (a.error) a.error = "";
+                else c.sendError = "";
                 changed();
               }}
             >
@@ -527,8 +629,29 @@ function App() {
             </div>
           ) : (
             <div className="messages">
-              {c.messages.map((m, i) => (
-                <Bubble key={i} m={m} />
+              {start > 0 && (
+                <button
+                  className="earlier"
+                  onClick={() => {
+                    if (log.current)
+                      scrollAnchor.current =
+                        log.current.scrollHeight - log.current.scrollTop;
+                    setPages({
+                      chat: c,
+                      count: c.messages.length - start + 60,
+                    });
+                  }}
+                >
+                  显示更早的消息（还有 {start} 条）
+                </button>
+              )}
+              {c.messages.slice(start).map((m, i) => (
+                <Bubble
+                  key={key + "-" + c.id + "-" + (i + start)}
+                  {...m}
+                  restore={restore}
+                  disabled={!!m.failure && a.busy}
+                />
               ))}
             </div>
           )}
@@ -545,6 +668,33 @@ function App() {
               >
                 <ArrowDown />
               </button>
+            )}
+            {(a.quotaBlocked || a.quotaError) && (
+              <div className="quotaAlert" role="status">
+                <span>
+                  {a.quotaBlocked
+                    ? "当前账号额度已用完，可切换账号继续。"
+                    : a.quotaError}
+                  {a.quotaBlocked &&
+                  a.usage.resetAt &&
+                  a.usage.resetAt * 1000 > Date.now()
+                    ? " 预计恢复时间 " +
+                      new Date(a.usage.resetAt * 1000).toLocaleString("zh-CN", {
+                        month: "numeric",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : ""}
+                  {a.quotaBlocked && a.quotaError ? " " + a.quotaError : ""}
+                </span>
+                <button
+                  disabled={a.quotaChecking}
+                  onClick={() => a.refreshQuota()}
+                >
+                  {a.quotaChecking ? "查询中" : "刷新额度"}
+                </button>
+              </div>
             )}
             {approval && (
               <div className="approval">
@@ -611,6 +761,7 @@ function App() {
                     e.keyCode !== 229
                   ) {
                     e.preventDefault();
+                    if (a.sendBlocked) return;
                     if (c.dir) void a.send();
                     else void choose();
                   }
@@ -650,8 +801,14 @@ function App() {
                 ) : (
                   <button
                     className="primary"
-                    disabled={!c.draft.trim()}
-                    title="发送"
+                    disabled={!c.draft.trim() || a.sendBlocked}
+                    title={
+                      a.quotaBlocked
+                        ? "额度已用完"
+                        : a.quotaChecking
+                          ? "正在确认额度"
+                          : "发送"
+                    }
                     onClick={() => (c.dir ? a.send() : choose())}
                   >
                     <ArrowUp />

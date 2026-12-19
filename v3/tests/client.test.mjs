@@ -242,3 +242,320 @@ test("old connection events cannot disconnect a new session or affect another ac
   await emit("codex", { key: a.key, epoch: a.epoch, msg });
   assert.ok(!a.ready && b.ready);
 });
+
+function prepare(a, text = "  检查这段代码\n") {
+  a.fresh("D:/src");
+  a.chat.id = "thread";
+  a.chat.attached = true;
+  a.chat.draft = text;
+  a.cache.set("thread", a.chat);
+  a.cache.delete("new:d:\\src");
+}
+
+function notify(a, method, fields) {
+  a.receive({ method, params: { threadId: "thread", ...fields } });
+}
+
+test("zero remaining in either window prevents thread and turn creation only for that account", async () => {
+  const a = account(),
+    b = account("B");
+  a.fresh("D:/one");
+  a.chat.draft = "keep this";
+  const sent = [];
+  write = (packet, key) => {
+    sent.push(key);
+    throw Error("unexpected packet");
+  };
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: {
+      primary: { usedPercent: 3 },
+      secondary: { usedPercent: 100 },
+    },
+  });
+  assert.equal(a.quota, 0);
+  assert.ok(a.sendBlocked && !b.sendBlocked);
+  await a.send();
+  assert.deepEqual(sent, []);
+  assert.equal(a.chat.draft, "keep this");
+  prepare(b);
+  notify(b, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 100 } },
+  });
+  await b.send();
+  assert.deepEqual(sent, []);
+});
+
+test("a stale quota read cannot undo exhaustion; recovery requires fresh confirmation", async () => {
+  const a = account();
+  prepare(a);
+  let id;
+  write = (p) => {
+    id = p.id;
+  };
+  const pending = a.refreshQuota();
+  assert.ok(a.sendBlocked);
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 100, resetsAt: 123 } },
+  });
+  const positive = { rateLimits: { primary: { usedPercent: 10 } } };
+  a.receive({ id, result: { ...positive, ordinaryUsageAllowed: true } });
+  await pending;
+  assert.ok(a.quotaBlocked);
+  notify(a, "account/rateLimits/updated", positive);
+  assert.ok(a.quotaBlocked);
+  for (const allowed of [false, null, true]) {
+    write = (p) =>
+      a.receive({
+        id: p.id,
+        result: { ...positive, ordinaryUsageAllowed: allowed },
+      });
+    await a.refreshQuota();
+    assert.equal(a.quotaBlocked, allowed !== true);
+  }
+  assert.equal(a.quota, 90);
+  assert.equal(a.chat.draft, "  检查这段代码\n");
+});
+
+test("quota depletion during thread setup prevents turn/start", async () => {
+  const a = account();
+  a.fresh("D:/one");
+  a.chat.draft = "pending";
+  const calls = [];
+  write = (p) => {
+    calls.push(p.method);
+    notify(a, "account/rateLimits/updated", {
+      rateLimits: { primary: { usedPercent: 100 } },
+    });
+    a.receive({
+      id: p.id,
+      result: {
+        thread: { id: "t" },
+        cwd: "D:/one",
+        sandbox: { type: "readOnly" },
+        approvalPolicy: "on-request",
+        approvalsReviewer: "user",
+      },
+    });
+  };
+  await a.send();
+  assert.deepEqual(calls, ["thread/start"]);
+  assert.equal(a.chat.draft, "pending");
+  assert.equal(a.busy, false);
+});
+
+test("usage-limit RPC error is localized, preserves the exact draft and blocks automatic resend", async () => {
+  const a = account();
+  prepare(a);
+  let count = 0;
+  write = (p) => {
+    count++;
+    a.receive({
+      id: p.id,
+      error: { message: "You've hit your usage limit. Upgrade to Plus." },
+    });
+  };
+  await a.send();
+  assert.match(a.chat.sendError, /额度已用完/);
+  assert.ok(a.quotaBlocked);
+  assert.equal(a.chat.draft, "  检查这段代码\n");
+  await a.send();
+  assert.equal(count, 1);
+});
+
+test("a failed streamed turn restores its prompt and keeps a Chinese label after reopening", async () => {
+  const a = account();
+  prepare(a);
+  const question = a.chat.draft;
+  write = (p) => {
+    if (p.method === "turn/start")
+      a.receive({
+        id: p.id,
+        result: { turn: { id: "t1", status: "inProgress" } },
+      });
+    else if (p.method === "thread/list")
+      a.receive({ id: p.id, result: { data: [] } });
+    else if (p.method === "thread/read")
+      a.receive({
+        id: p.id,
+        result: {
+          thread: {
+            id: "thread",
+            cwd: "D:/src",
+            turns: [
+              {
+                id: "t1",
+                status: "failed",
+                items: [
+                  {
+                    type: "userMessage",
+                    content: [{ type: "text", text: question }],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+    else throw Error(p.method);
+  };
+  await a.send();
+  assert.equal(a.chat.draft, "");
+  notify(a, "error", {
+    turnId: "t1",
+    willRetry: false,
+    error: { codexErrorInfo: "usageLimitExceeded", message: "Limit exceeded" },
+  });
+  notify(a, "turn/completed", { turn: { id: "t1", status: "failed" } });
+  assert.equal(a.chat.draft, question);
+  assert.ok(a.quotaBlocked);
+  assert.match(a.chat.messages[0].failure, /额度/);
+  a.chat.draft = "manually edited";
+  a.fresh("D:/other");
+  a.releaseIdle();
+  await a.open({ id: "thread", name: "history" });
+  assert.equal(a.chat.draft, "manually edited");
+  assert.match(a.chat.messages[0].failure, /额度/);
+  assert.equal(a.chat.messages[0].text, question);
+});
+
+test("a historical failure can be edited without locking the current account", async () => {
+  const a = account();
+  write = (p) =>
+    a.receive({
+      id: p.id,
+      result: {
+        thread: {
+          id: "old",
+          cwd: "D:/",
+          turns: [
+            {
+              id: "previous",
+              status: "failed",
+              error: { codexErrorInfo: "usageLimitExceeded" },
+              items: [
+                {
+                  type: "userMessage",
+                  content: [{ type: "text", text: "old draft" }],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+  await a.open({ id: "old" });
+  assert.match(a.chat.messages[0].failure, /额度/);
+  assert.equal(a.chat.draft, "");
+  assert.equal(a.quotaBlocked, false);
+});
+
+test("idle pruning does not drop a live task, approvals, drafts or streamed text", async () => {
+  const a = account();
+  a.fresh("D:/other");
+  const old = a.chat;
+  old.draft = "keep";
+  old.messages = [{ role: "assistant", text: "reloadable" }];
+  old.diff = "diff";
+  prepare(a);
+  write = (p) => a.receive({ id: p.id, result: { turn: { id: "turn" } } });
+  await a.send();
+  notify(a, "error", {
+    turnId: "turn",
+    willRetry: true,
+    error: { message: "network error" },
+  });
+  notify(a, "item/agentMessage/delta", {
+    turnId: "turn",
+    itemId: "i",
+    delta: "hello",
+  });
+  const req = approval(a, 7);
+  a.releaseIdle();
+  assert.ok(a.busy && a.chat.messages.at(-1).streaming);
+  assert.deepEqual(a.approval, [req]);
+  assert.equal(a.chat.messages.at(-1).text, "hello");
+  assert.equal(old.draft, "keep");
+  assert.equal(old.diff, "");
+  assert.equal(old.messages.length, 0);
+  notify(a, "item/completed", {
+    turnId: "turn",
+    item: { id: "i", type: "agentMessage", text: "hello world" },
+  });
+  assert.equal(a.chat.messages.at(-1).text, "hello world");
+  assert.equal(a.chat.messages.at(-1).streaming, false);
+});
+
+test("a progress event does not hide a denial returned by the concurrent quota check", async () => {
+  const a = account();
+  let pending;
+  write = (p) => {
+    pending = p.id;
+  };
+  const result = a.refreshQuota();
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 40 } },
+  });
+  a.receive({
+    id: pending,
+    result: { rateLimits: { primary: { usedPercent: 100 } } },
+  });
+  await result;
+  assert.ok(a.sendBlocked);
+  const recovery = a.refreshQuota();
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 5 } },
+  });
+  a.receive({
+    id: pending,
+    result: {
+      ordinaryUsageAllowed: true,
+      rateLimits: { primary: { usedPercent: 5 } },
+    },
+  });
+  await recovery;
+  assert.equal(a.sendBlocked, false);
+});
+
+test("two active accounts keep independent output and failures for identical thread IDs", async () => {
+  const a = account(),
+    b = account("B");
+  prepare(a, "first");
+  prepare(b, "second");
+  write = (p, key) =>
+    accounts
+      .get(key)
+      .receive({
+        id: p.id,
+        result:
+          p.method === "turn/start" ? { turn: { id: "run" } } : { data: [] },
+      });
+  await Promise.all([a.send(), b.send()]);
+  for (const client of [a, b]) {
+    await emit("codex", {
+      key: client.key,
+      epoch: client.epoch,
+      msg: {
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "thread",
+          turnId: "run",
+          itemId: "response",
+          delta: client.key.repeat(4096),
+        },
+      },
+    });
+  }
+  notify(b, "turn/completed", {
+    turn: {
+      id: "run",
+      status: "failed",
+      error: { codexErrorInfo: "usageLimitExceeded" },
+    },
+  });
+  assert.ok(a.busy && !a.sendBlocked);
+  assert.ok(b.quotaBlocked && !b.busy);
+  assert.equal(b.chat.draft, "second");
+  assert.equal(a.chat.messages.at(-1).text, "A".repeat(4096));
+  notify(a, "turn/completed", { turn: { id: "run", status: "completed" } });
+  assert.ok(!a.busy && !a.chat.draft);
+});

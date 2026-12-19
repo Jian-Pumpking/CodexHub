@@ -254,11 +254,49 @@ async fn packet(
     receipt.await.map_err(|_| "写入 Codex 失败".into())
 }
 
+// The WebView must stay responsive to session events; never suspend it.
+#[tauri::command]
+fn memory_mode(window: tauri::WebviewWindow, low: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        window
+            .with_webview(move |webview| {
+                // SAFETY: with_webview runs on the owning UI thread. The COM
+                // references stay inside the callback. Older runtimes may lack v19.
+                unsafe {
+                    let Ok(core) = webview.controller().CoreWebView2() else {
+                        return;
+                    };
+                    let Ok(view) = core.cast::<ICoreWebView2_19>() else {
+                        return;
+                    };
+                    let level = if low {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    };
+                    let _ = view.SetMemoryUsageTargetLevel(level);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(Pool::default())
         .invoke_handler(tauri::generate_handler![
-            connect, disconnect, folder, packet
+            connect,
+            disconnect,
+            folder,
+            packet,
+            memory_mode
         ])
         .run(tauri::generate_context!())
         .expect("无法启动 Codex Hub");
