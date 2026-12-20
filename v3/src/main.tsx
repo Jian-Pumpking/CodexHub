@@ -2,6 +2,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
   memo,
+  useMemo,
   useCallback,
   useEffect,
   useState,
@@ -58,6 +59,7 @@ import {
   title,
   updates,
   type Entry,
+  historyGroups,
   type Profile,
   type Message,
 } from "./client";
@@ -342,6 +344,72 @@ function ModelPicker({ account: a }: { account: Account }) {
   );
 }
 
+function HistoryRow({
+  account,
+  members,
+}: {
+  account: Account;
+  members: Entry[];
+}) {
+  const [expanded, toggle] = useState(false);
+  const [primary, ...others] = members;
+  const hasDraft = others.some((t) => account.cache.get(t.id)?.draft);
+  const row = (t: Entry, nested = false) => {
+    const date = new Date(t.updatedAt * 1000);
+    const when = date.toLocaleString("zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return (
+      <button
+        key={t.id}
+        disabled={account.busy}
+        title={[title(t), when, t.preview, t.id].filter(Boolean).join("\n")}
+        className={"thread " + (t.id === account.chat.id ? "active" : "")}
+        onClick={() => account.open(t)}
+      >
+        <span>
+          {account.cache.get(t.id)?.draft ? "✎ " : ""}
+          {nested ? when : title(t)}
+        </span>
+        <small>
+          {nested
+            ? t.id.slice(-6)
+            : date.toLocaleDateString("zh-CN", {
+                month: "numeric",
+                day: "numeric",
+              })}
+        </small>
+      </button>
+    );
+  };
+  if (!others.length) return row(primary);
+  return (
+    <>
+      <div className="historyGroup">
+        <button
+          className="historyCount"
+          aria-expanded={expanded}
+          title={expanded ? "收起同名会话" : "查看其他同名会话"}
+          aria-label={title(primary) + "，共 " + members.length + " 条同名会话"}
+          onClick={() => toggle(!expanded)}
+        >
+          {expanded ? <ChevronDown /> : <ChevronRight />}
+          {members.length}
+          {hasDraft && "✎"}
+        </button>
+        {row(primary)}
+      </div>
+      {expanded && (
+        <div className="historyOthers">{others.map((t) => row(t, true))}</div>
+      )}
+    </>
+  );
+}
+
 function App() {
   const [, update] = useState(0),
     [key, select] = useState(profiles[0].key);
@@ -463,15 +531,10 @@ function App() {
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   });
-  const groups = new Map<string, Entry[]>();
-  for (const t of a.list) {
-    if (
-      !(title(t) + " " + t.cwd).toLowerCase().includes(a.search.toLowerCase())
-    )
-      continue;
-    if (!groups.has(t.cwd)) groups.set(t.cwd, []);
-    groups.get(t.cwd)!.push(t);
-  }
+  const groups = useMemo(
+    () => historyGroups(a.list, a.search, c.id),
+    [a.list, a.search, c.id],
+  );
   async function choose() {
     if (a.busy) return;
     const dir = await pick();
@@ -582,7 +645,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 8</span>
+        <span className="alpha">Alpha 9</span>
         <div className="grow" />
         <button
           className={"overviewButton" + (waiting ? " attention" : "")}
@@ -809,8 +872,8 @@ function App() {
                   </span>
                 </button>
               ))}
-            {[...groups].map(([dir, items]) => (
-              <div key={dir}>
+            {groups.map(({ dir, rows }) => (
+              <div key={a.key + ":" + dir}>
                 <div className="folder">
                   <button
                     title={dir}
@@ -839,29 +902,12 @@ function App() {
                   </button>
                 </div>
                 {!collapsed.includes(dir) &&
-                  items.map((t) => (
-                    <button
-                      key={t.id}
-                      disabled={a.busy}
-                      title={title(t)}
-                      className={"thread " + (t.id === c.id ? "active" : "")}
-                      onClick={() => a.open(t)}
-                    >
-                      <span>
-                        {a.cache.get(t.id)?.draft ? "✎ " : ""}
-                        {title(t)}
-                      </span>
-                      <small>
-                        {new Date(t.updatedAt * 1000).toLocaleDateString(
-                          "zh-CN",
-                          { month: "numeric", day: "numeric" },
-                        )}
-                      </small>
-                    </button>
+                  rows.map(({ key, members }) => (
+                    <HistoryRow key={key} account={a} members={members} />
                   ))}
               </div>
             ))}
-            {!groups.size && (
+            {!groups.length && (
               <div className="empty">
                 <MessagesSquare />
                 {a.loading

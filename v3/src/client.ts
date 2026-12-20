@@ -39,6 +39,44 @@ export const title = (e: Entry) => {
     ? "副本 · " + name
     : name;
 };
+// Group display rows only. Every member retains its server ID, draft and history.
+export function historyGroups(list: Entry[], search: string, activeId: string) {
+  const folders = new Map<
+    string,
+    { dir: string; rows: Map<string, Entry[]> }
+  >();
+  const query = search.trim().toLowerCase();
+  const unique = new Map<string, Entry>();
+  for (const item of list) {
+    const old = unique.get(item.id);
+    if (!old || item.updatedAt > old.updatedAt) unique.set(item.id, item);
+  }
+  for (const item of unique.values()) {
+    const label = title(item).trim().replace(/\s+/g, " ");
+    if (!(label + " " + item.cwd).toLowerCase().includes(query)) continue;
+    const path = normalize(item.cwd);
+    if (!folders.has(path))
+      folders.set(path, { dir: item.cwd, rows: new Map() });
+    const rows = folders.get(path)!.rows;
+    const key =
+      !label || label === "未命名会话"
+        ? "id:" + item.id
+        : (item.forkedFromId ? "copy:" : "title:") + label;
+    if (!rows.has(key)) rows.set(key, []);
+    rows.get(key)!.push(item);
+  }
+  return [...folders.values()].map(({ dir, rows }) => ({
+    dir,
+    rows: [...rows].map(([key, members]) => {
+      members.sort(
+        (a, b) =>
+          Number(b.id === activeId) - Number(a.id === activeId) ||
+          b.updatedAt - a.updatedAt,
+      );
+      return { key, members };
+    }),
+  }));
+}
 export type Model = {
   id: string;
   label: string;
@@ -447,7 +485,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.8",
+          version: "3.0.0-alpha.9",
         },
       });
       if (this.epoch !== epoch) return false;

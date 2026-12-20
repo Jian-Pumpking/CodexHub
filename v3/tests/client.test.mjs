@@ -256,6 +256,47 @@ function prepare(a, text = "  检查这段代码\n") {
   a.cache.delete("new:d:\\src");
 }
 
+test("same titles collapse by project, keeping selected id and latest revision", async () => {
+  const { historyGroups } = await import("../src/client.ts");
+  const old = {
+    id: "old",
+    cwd: "D:/personal",
+    name: "推荐轻量虚拟机方案",
+    updatedAt: 19,
+  };
+  const next = { ...old, id: "new", cwd: "d:\\personal\\", updatedAt: 20 };
+  const list = [
+    next,
+    old,
+    { ...next, updatedAt: 18 },
+    { ...old, id: "other", cwd: "D:/work" },
+  ];
+  const groups = historyGroups(list, "", "");
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].rows.length, 1);
+  assert.deepEqual(groups[0].rows[0].members, [next, old]);
+  assert.deepEqual(historyGroups(list, "虚拟机", "old")[0].rows[0].members, [
+    old,
+    next,
+  ]);
+  assert.equal(
+    historyGroups(list, "work", "")[0].rows[0].members[0].id,
+    "other",
+  );
+});
+
+test("unrelated unnamed records and explicit copies keep separate rows", async () => {
+  const { historyGroups } = await import("../src/client.ts");
+  const t = { id: "1", cwd: "D:/src", updatedAt: 1 };
+  const list = [
+    t,
+    { ...t, id: "2" },
+    { ...t, id: "3", name: "副本 · 示例" },
+    { ...t, id: "4", name: "示例", forkedFromId: "3" },
+  ];
+  assert.equal(historyGroups(list, "", "")[0].rows.length, 4);
+});
+
 function notify(a, method, fields) {
   a.receive({ method, params: { threadId: "thread", ...fields } });
 }
@@ -339,13 +380,11 @@ test("equal thread and turn ids stay independent across accounts, approvals, pla
   prepare(a);
   prepare(b);
   write = (p, key) =>
-    accounts
-      .get(key)
-      .receive({
-        id: p.id,
-        result:
-          p.method === "turn/start" ? { turn: { id: "turn" } } : { data: [] },
-      });
+    accounts.get(key).receive({
+      id: p.id,
+      result:
+        p.method === "turn/start" ? { turn: { id: "turn" } } : { data: [] },
+    });
   await Promise.all([a.send(), b.send()]);
   a.usage.update({ primary: { usedPercent: 32 } }, true, true);
   tokens(a, "turn", snapshot());

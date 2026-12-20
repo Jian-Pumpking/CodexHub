@@ -280,6 +280,34 @@ progress {
   background: var(--soft);
   color: var(--accent);
 }
+.historyGroup {
+  display: flex;
+  align-items: center;
+}
+.historyCount {
+  flex: none;
+  gap: 1px;
+  padding: 6px 4px;
+  color: var(--accent);
+  font-size: 12px;
+}
+.historyCount svg {
+  width: 13px;
+}
+.historyGroup .thread {
+  flex: 1;
+  padding-left: 5px;
+}
+.historyOthers {
+  border-left: 1px solid var(--line);
+  margin-left: 15px;
+}
+.historyOthers .thread {
+  padding-left: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .empty {
   align-items: center;
   gap: 12px;
