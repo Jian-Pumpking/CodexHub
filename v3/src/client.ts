@@ -92,13 +92,35 @@ const normalize = (path: string) =>
 export function sameProject(left: string, right: string) {
   return normalize(left) === normalize(right);
 }
+function historyKey(e: Entry) {
+  const label = (e.name || e.preview || "").replace(/^副本 · /, "").trim();
+  return label && JSON.stringify([normalize(e.cwd || ""), label]);
+}
+export function relatedEntry(t: Entry, c: Conversation) {
+  return (
+    t.id === c.id ||
+    t.forkedFromId === c.id ||
+    t.parentThreadId === c.id ||
+    c.forkedFromId === t.id ||
+    (sameProject(t.cwd, c.dir) &&
+      title(t).replace(/^副本 · /, "") === c.name.replace(/^副本 · /, ""))
+  );
+}
 export class Conversation {
   id = "";
+  forkedFromId?: string;
   name = "新会话";
   draft = "";
   writable = false;
   attached = false;
-  lastSend?: { method: string; original: string; target: string };
+  lastSend?: {
+    method: string;
+    original: string;
+    target: string;
+    at: number;
+    seen: Set<string>;
+    turnId?: string;
+  };
   model = "";
   effort = "";
   savedModel = "";
@@ -308,6 +330,49 @@ export class Account {
     );
   }
   list: Entry[] = [];
+  private lineage = new Map<string, string | null>();
+  private rememberSource(id: string, source?: string | null) {
+    if (!source && this.lineage.has(id)) return;
+    this.lineage.set(id, source || null);
+    if (!source) return;
+    const entry = this.list.find((t) => t.id === id);
+    if (entry) entry.forkedFromId = source;
+    const chat = this.cache.get(id);
+    if (chat) {
+      chat.forkedFromId = source;
+      if (entry) chat.name = title(entry);
+    }
+  }
+  // CLI 0.179 can omit forkedFromId in thread/list even when thread/read
+  // returns the parent. Never infer a branch from a matching title.
+  private async checkSources(epoch: string) {
+    const keys = new Map<string, number>();
+    for (const t of this.list) {
+      const key = historyKey(t);
+      if (key) keys.set(key, (keys.get(key) || 0) + 1);
+      if (t.forkedFromId) this.lineage.set(t.id, t.forkedFromId);
+      else t.forkedFromId = this.lineage.get(t.id) ?? null;
+    }
+    const candidates = this.list
+      .filter(
+        (t) => !this.lineage.has(t.id) && (keys.get(historyKey(t)) || 0) > 1,
+      )
+      .slice(0, 12);
+    for (const t of candidates) {
+      if (!this.ready || this.epoch !== epoch) return;
+      try {
+        const { thread } = await this.rpc("thread/read", {
+          threadId: t.id,
+          includeTurns: false,
+        });
+        if (this.epoch !== epoch) return;
+        if (thread?.id === t.id) this.rememberSource(t.id, thread.forkedFromId);
+      } catch {
+        // A metadata lookup must not prevent opening or continuing a chat.
+      }
+    }
+    if (candidates.length && this.epoch === epoch) changed();
+  }
   cursor = "";
   loading = false;
   search = "";
@@ -379,6 +444,7 @@ export class Account {
       this.markFailed(failure, this.turn);
     }
     this.epoch = "";
+    this.lineage.clear();
     this.loaded.clear();
     this.restarting = false;
     this.ready = false;
@@ -453,7 +519,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.10",
+          version: "3.0.0-alpha.11",
         },
       });
       if (this.epoch !== epoch) return false;
@@ -573,6 +639,7 @@ export class Account {
         ).values(),
       ];
       this.cursor = r.nextCursor || "";
+      void this.checkSources(epoch);
     } catch (e) {
       if (epoch === this.epoch)
         this.error = "会话列表加载失败。" + explain(e).message;
@@ -621,9 +688,11 @@ export class Account {
       if (!e.id || thread.id !== e.id) throw Error("会话标识不一致");
       const c = this.cache.get(e.id) || new Conversation(thread.cwd);
       c.id = e.id;
+      this.rememberSource(e.id, thread.forkedFromId || e.forkedFromId);
+      c.forkedFromId = this.lineage.get(e.id) || undefined;
       c.name = title({
         ...e,
-        forkedFromId: thread.forkedFromId ?? e.forkedFromId,
+        forkedFromId: c.forkedFromId,
       });
       c.savedModel = thread.model ?? c.savedModel;
       c.savedEffort = thread.reasoningEffort ?? c.savedEffort;
@@ -725,6 +794,10 @@ export class Account {
     const epoch = this.epoch;
     this.busy = true;
     this.doing = "准备会话";
+    const at = Math.floor(Date.now() / 1000);
+    const seen = new Set(
+      this.list.filter((t) => relatedEntry(t, c)).map((t) => t.id),
+    );
     this.error = "";
     c.diff = "";
     c.sendError = "";
@@ -836,6 +909,8 @@ export class Account {
         c.savedEffort = r.reasoningEffort ?? c.savedEffort;
         c.attached = true;
         this.cache.set(id, c);
+        if (copy || r.thread.forkedFromId)
+          this.rememberSource(id, copy ? original : r.thread.forkedFromId);
       }
       if (this.epoch !== epoch) return;
       if (this.sendBlocked)
@@ -844,7 +919,7 @@ export class Account {
         );
       if (!c.id || (!copy && original && c.id !== original))
         throw Error("续聊目标变化，未发送。请重新打开原会话。");
-      c.lastSend = { method, original, target: c.id };
+      c.lastSend = { method, original, target: c.id, at, seen };
       this.doing = "正在发送";
       this.submittedAt = Date.now();
       this.outputBefore = freshThread ? 0 : c.task?.usage?.total.outputTokens;
@@ -899,6 +974,7 @@ export class Account {
   private beginTurn(id: string) {
     if (!id || this.turn || !this.submitted) return;
     this.turn = id;
+    if (this.chat.lastSend) this.chat.lastSend.turnId = id;
     this.doing = "思考中";
     const task = new TurnMonitor(id, this.submittedAt, this.outputBefore);
     task.record(this.doing);

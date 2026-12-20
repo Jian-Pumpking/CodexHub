@@ -56,6 +56,7 @@ import {
   changed,
   pick,
   sameProject,
+  relatedEntry,
   title,
   updates,
   type Entry,
@@ -589,7 +590,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 10</span>
+        <span className="alpha">Alpha 11</span>
         <div className="grow" />
         <button
           className={"overviewButton" + (waiting ? " attention" : "")}
@@ -1365,23 +1366,37 @@ function App() {
                     {c.lastSend.method}　{c.lastSend.original || "新会话"}
                     <br />
                     turn/start　{c.lastSend.target}
+                    <br />
+                    {c.lastSend.turnId && "本轮 ID　" + c.lastSend.turnId}
+                    <br />
+                    {c.lastSend.original === c.lastSend.target &&
+                      "本次发送沿用原会话 ID"}
                   </p>
                 )}
                 {a.list
-                  .filter(
-                    (t) =>
-                      t.id === c.id ||
-                      (sameProject(t.cwd, c.dir) &&
-                        title(t).replace(/^副本 · /, "") ===
-                          c.name.replace(/^副本 · /, "")),
-                  )
+                  .filter((t) => relatedEntry(t, c))
                   .map((t) => (
                     <section key={t.id}>
                       <b>
-                        {t.id === c.id ? "当前记录" : "同名记录"} ·{" "}
-                        {t.originator || "来源未知"}
+                        {t.id === c.id
+                          ? "当前记录"
+                          : t.forkedFromId === c.id
+                            ? "分支记录"
+                            : c.forkedFromId === t.id
+                              ? "原记录"
+                              : "相关记录"}{" "}
+                        · {t.originator || "来源未知"}
                       </b>
                       <div>ID　{t.id}</div>
+                      {c.lastSend && (
+                        <div>
+                          {c.lastSend.seen.has(t.id)
+                            ? "本次发送前已在列表中"
+                            : t.createdAt && t.createdAt < c.lastSend.at
+                              ? "创建于本次发送之前"
+                              : "发送前未在相关列表中，需核对创建时间"}
+                        </div>
+                      )}
                       {t.forkedFromId && <div>副本来源　{t.forkedFromId}</div>}
                       {t.parentThreadId && (
                         <div>父任务　{t.parentThreadId}</div>

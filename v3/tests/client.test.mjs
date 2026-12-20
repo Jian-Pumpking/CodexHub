@@ -1390,6 +1390,95 @@ test("catalog failure is recoverable, and late responses do not populate a disco
   assert.deepEqual(a.models, []);
 });
 
+test("a list refresh with missing fork metadata preserves the actual parent on direct continuation", async () => {
+  const a = account();
+  const row = {
+    cwd: "D:/personal",
+    name: "推荐轻量虚拟机方案",
+    updatedAt: 100,
+  };
+  const list = () => [
+    { ...row, id: "child", forkedFromId: null },
+    { ...row, id: "parent", forkedFromId: null },
+  ];
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/list") return { data: list() };
+    if (p.method === "thread/read")
+      return {
+        thread: {
+          ...row,
+          id: p.params.threadId,
+          forkedFromId: p.params.threadId === "child" ? "parent" : null,
+          turns: [],
+        },
+      };
+    if (p.method === "thread/resume")
+      return setupThread("child", {
+        cwd: row.cwd,
+        thread: { ...row, id: "child" },
+      });
+    if (p.method === "turn/start") return { turn: { id: "turn" } };
+    throw Error(p.method);
+  });
+  await a.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(title(a.list[0]), "副本 · " + row.name);
+  assert.equal(title(a.list[1]), row.name);
+  await a.open(a.list[0]);
+  a.chat.draft = "继续";
+  await a.send();
+  notify(a, "turn/completed", {
+    threadId: "child",
+    turn: { id: "turn", status: "completed" },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(a.list.length, 2);
+  assert.equal(a.list[0].forkedFromId, "parent");
+  assert.deepEqual([...a.chat.lastSend.seen], ["child", "parent"]);
+  assert.equal(a.chat.lastSend.turnId, "turn");
+  assert.deepEqual(
+    calls
+      .filter((p) => p.method === "thread/read" && !p.params.includeTurns)
+      .map((p) => p.params.threadId),
+    ["child", "parent"],
+  );
+  assert.deepEqual(
+    calls
+      .filter((p) =>
+        ["thread/start", "thread/fork", "thread/resume", "turn/start"].includes(
+          p.method,
+        ),
+      )
+      .map((p) => [p.method, p.params.threadId]),
+    [
+      ["thread/resume", "child"],
+      ["turn/start", "child"],
+    ],
+  );
+});
+
+test("unrelated titles stay independent and mismatched metadata is ignored", async () => {
+  const a = account();
+  const calls = replyOn(a, (p) =>
+    p.method === "thread/list"
+      ? {
+          data: ["x", "y", "z"].map((id, i) => ({
+            id,
+            cwd: i === 2 ? "D:/other" : "D:/personal",
+            name: "same",
+          })),
+        }
+      : { thread: { id: "wrong", forkedFromId: "x" } },
+  );
+  await a.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(a.list.map(title), ["same", "same", "same"]);
+  assert.deepEqual(
+    calls.slice(1).map((p) => p.params.threadId),
+    ["x", "y"],
+  );
+});
+
 test("opening a historical chat after restart resumes its exact id without a duplicate", async () => {
   for (let round = 0; round < 2; round++) {
     const a = account();
