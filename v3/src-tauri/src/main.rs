@@ -429,6 +429,62 @@ fn memory_mode(window: tauri::WebviewWindow, low: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn save_trace(path: &Path, data: &str) -> Result<(), String> {
+    use std::io::Write;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("请选择 .json 文件名".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| "无法创建日志，请选择新文件名和可写目录")?;
+    file.write_all(data.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "写入日志失败，请检查磁盘空间并重试".into())
+}
+
+#[tauri::command]
+async fn export_trace(data: String) -> Result<bool, String> {
+    if data.len() > 1_048_576
+        || !serde_json::from_str::<Value>(&data).is_ok_and(|v| v["events"].is_array())
+    {
+        return Err("日志内容无效或超过大小限制".into());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("导出续聊日志")
+        .add_filter("JSON", &["json"])
+        .set_file_name(format!("CodexHub-session-{stamp}.json"))
+        .save_file()
+        .await
+    else {
+        return Ok(false);
+    };
+    let path = file.path().to_owned();
+    tokio::task::spawn_blocking(move || save_trace(&path, &data))
+        .await
+        .map_err(|_| "导出日志失败".to_string())??;
+    Ok(true)
+}
+
+#[test]
+fn trace_export_preserves_utf8_and_never_replaces_existing_files() {
+    let name = format!("hub-trace-{}", std::process::id());
+    let path = std::env::temp_dir().join(name).with_extension("json");
+    assert!(save_trace(&path.with_extension("exe"), "x").is_err());
+    save_trace(&path, "续聊").unwrap();
+    assert!(save_trace(&path, "overwrite").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "续聊");
+    std::fs::remove_file(path).unwrap();
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(Pool::default())
@@ -438,6 +494,7 @@ fn main() {
             folder,
             packet,
             memory_mode,
+            export_trace,
             desktop::open_native,
             auth::sign_in,
             auth::cancel_sign_in,

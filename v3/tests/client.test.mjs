@@ -1479,6 +1479,124 @@ test("unrelated titles stay independent and mismatched metadata is ignored", asy
   );
 });
 
+test("trace links actual resume, turn, completion and refreshed related IDs without message content", async () => {
+  const a = account();
+  const entry = {
+    id: "original",
+    cwd: "D:/src",
+    name: "secret title",
+    createdAt: 123,
+    updatedAt: 234,
+  };
+  a.list = [entry];
+  const calls = replyOn(
+    a,
+    (p) =>
+      ({
+        "thread/read": {
+          thread: { ...entry, id: p.params.threadId, turns: [] },
+        },
+        "thread/resume": setupThread("original"),
+        "turn/start": { turn: { id: "turn-1" } },
+        "thread/list": {
+          data: [entry, { ...entry, id: "new-id", forkedFromId: "original" }],
+        },
+      })[p.method],
+  );
+  await a.open(entry);
+  a.chat.draft = "private message";
+  await a.send();
+  notify(a, "turn/completed", {
+    threadId: "original",
+    turn: { id: "turn-1", status: "completed" },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const dump = a.trace.export();
+  assert.doesNotMatch(dump, /secret title|private message|D:\/src|\.test-A/);
+  const rows = JSON.parse(dump).events;
+  assert.deepEqual(
+    rows.filter((r) => r.event === "request").map((r) => [r.request, r.method]),
+    calls.map((p) => [p.id, p.method]),
+  );
+  const before = rows.find((r) => r.event === "before");
+  const after = rows.find((r) => r.event === "after");
+  assert.equal(before.beforeId, "original");
+  assert.equal(after.afterId, "original");
+  assert.equal(after.trace, before.trace);
+  assert.equal(after.turnId, "turn-1");
+  assert.deepEqual(
+    rows.filter((r) => r.event === "after_related").map((r) => r.threadId),
+    ["original", "new-id"],
+  );
+  assert.equal(
+    rows.find((r) => r.event === "after_related" && r.threadId === "new-id")
+      .forkedFromId,
+    "original",
+  );
+});
+
+test("attached send logs turn/start alone, including safe error data and disconnects", async () => {
+  const a = account();
+  prepare(a, "sensitive prompt");
+  write = (p) =>
+    a.receive({
+      id: p.id,
+      error: { code: -32123, message: "sensitive error with token" },
+    });
+  await a.send();
+  const first = JSON.parse(a.trace.export()).events;
+  assert.deepEqual(
+    first.filter((r) => r.event === "request").map((r) => r.method),
+    ["turn/start"],
+  );
+  assert.equal(first.find((r) => r.event === "rpc_failed").code, -32123);
+  write = (p) => a.receive({ id: p.id, result: { turn: { id: "active" } } });
+  await a.send();
+  await a.close();
+  const dump = a.trace.export();
+  assert.doesNotMatch(dump, /sensitive|token/);
+  assert.equal(JSON.parse(dump).events.at(-1).event, "disconnected");
+});
+
+test("log persists per profile, is bounded and clearable, and handles storage failures", async () => {
+  const { SessionTrace } = await import("../src/trace.ts");
+  const store = new Map();
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k) => store.get(k),
+        setItem: (k, v) => store.set(k, v),
+        removeItem: (k) => store.delete(k),
+      },
+    });
+    const a = new SessionTrace("a");
+    for (let i = 0; i < 505; i++) a.record("before", { beforeId: "a-" + i });
+    const restored = new SessionTrace("a");
+    assert.equal(restored.count, 500);
+    assert.equal(JSON.parse(restored.export()).events[0].beforeId, "a-5");
+    assert.equal(new SessionTrace("b").count, 0);
+    restored.clear();
+    assert.equal(new SessionTrace("a").count, 0);
+    localStorage.setItem = () => {
+      throw Error("full");
+    };
+    restored.record("before", {
+      beforeId: "safe",
+      threadId: "D:/private",
+      status: "email@example.com",
+      prompt: "private",
+    });
+    assert.equal(restored.volatile, true);
+    assert.equal(restored.count, 1);
+    assert.doesNotMatch(restored.export(), /private|email/);
+  } finally {
+    if (prior) Object.defineProperty(globalThis, "localStorage", prior);
+    else delete globalThis.localStorage;
+  }
+});
+
 test("opening a historical chat after restart resumes its exact id without a duplicate", async () => {
   for (let round = 0; round < 2; round++) {
     const a = account();

@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 
 import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes } from "./monitor.ts";
+import { SessionTrace, hubVersion } from "./trace.ts";
 export type Profile = { key: string; name: string; home: string };
 type Packet = Record<string, any>;
 export type Entry = {
@@ -404,7 +405,10 @@ export class Account {
     number,
     { resolve: (v: Packet) => void; reject: (e: Error) => void }
   >();
-  constructor(public profile: Profile) {}
+  readonly trace: SessionTrace;
+  constructor(public profile: Profile) {
+    this.trace = new SessionTrace(profile.key);
+  }
   get key() {
     return this.profile.key;
   }
@@ -416,20 +420,58 @@ export class Account {
   }
   private async rpc(method: string, params: Packet = {}): Promise<Packet> {
     const id = method === "initialize" ? 0 : ++this.seq;
+    const trace = this.trace.current;
+    const request = {
+      method,
+      request: id,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      includeTurns: params.includeTurns,
+    };
+    let timedOut = false;
     let timer: number | undefined;
     try {
-      return await new Promise<Packet>((resolve, reject) => {
+      const result = await new Promise<Packet>((resolve, reject) => {
         this.calls.set(id, { resolve, reject });
         timer = window.setTimeout(
-          () => reject(Error(method + " 超时，请刷新历史核对结果")),
+          () => {
+            timedOut = true;
+            reject(Error(method + " 超时，请刷新历史核对结果"));
+          },
           method === "account/rateLimits/read" ||
             method === "model/list" ||
             method === "windowsSandbox/readiness"
             ? 12000
             : 60000,
         );
+        this.trace.record("request", request, trace);
         this.write({ id, method, params }).catch(reject);
       });
+      this.trace.record(
+        "response",
+        {
+          ...request,
+          afterId: result?.thread?.id,
+          turnId: result?.turn?.id ?? params.turnId,
+          forkedFromId: result?.thread?.forkedFromId,
+          parentThreadId: result?.thread?.parentThreadId,
+          status: result?.turn?.status,
+          count: result?.data?.length,
+        },
+        trace,
+      );
+      return result;
+    } catch (error) {
+      this.trace.record(
+        "rpc_failed",
+        {
+          ...request,
+          code: (error as Packet)?.code,
+          status: timedOut ? "timeout" : "error",
+        },
+        trace,
+      );
+      throw error;
     } finally {
       clearTimeout(timer);
       this.calls.delete(id);
@@ -437,6 +479,11 @@ export class Account {
   }
   close(reason = "") {
     const epoch = this.epoch;
+    if (this.submitted || this.turn)
+      this.trace.record("disconnected", {
+        afterId: this.chat.id,
+        turnId: this.turn,
+      });
     if (this.submitted) {
       const failure = this.turnError
         ? explain(this.turnError).message
@@ -519,7 +566,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.11",
+          version: hubVersion,
         },
       });
       if (this.epoch !== epoch) return false;
@@ -619,9 +666,34 @@ export class Account {
       c.diff = "";
     }
   }
+  private relatedTrace(
+    event: "before_related" | "after_related",
+    chat: Conversation,
+    trace: string,
+  ) {
+    const entries = this.list.filter((t) => relatedEntry(t, chat));
+    for (const t of entries.slice(0, 12))
+      this.trace.record(
+        event,
+        {
+          threadId: t.id,
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+          parentThreadId: t.parentThreadId,
+          forkedFromId: t.forkedFromId,
+          count: entries.length,
+        },
+        trace,
+      );
+  }
   async refresh(more = false) {
-    if (!this.ready || this.restarting || this.loading) return;
-    const epoch = this.epoch;
+    const epoch = this.epoch,
+      trace = this.trace.current,
+      chat = this.chat;
+    if (!this.ready || this.restarting || this.loading) {
+      this.trace.record("refresh_skipped", { threadId: chat.id }, trace);
+      return;
+    }
     this.loading = true;
     changed();
     try {
@@ -640,6 +712,16 @@ export class Account {
       ];
       this.cursor = r.nextCursor || "";
       void this.checkSources(epoch);
+      this.trace.record(
+        "refresh",
+        {
+          threadId: chat.id,
+          count: this.list.length,
+          status: more ? "more" : "first",
+        },
+        trace,
+      );
+      if (chat.id) this.relatedTrace("after_related", chat, trace);
     } catch (e) {
       if (epoch === this.epoch)
         this.error = "会话列表加载失败。" + explain(e).message;
@@ -674,6 +756,8 @@ export class Account {
   }
   async open(e: Entry) {
     if (this.busy || !this.ready || this.nativeOpening) return;
+    this.trace.begin();
+    this.trace.record("open", { beforeId: this.chat.id, threadId: e.id });
     this.busy = true;
     this.doing = "读取会话";
     this.error = "";
@@ -743,7 +827,16 @@ export class Account {
       }
       this.cache.set(e.id, c);
       this.chat = c;
+      this.trace.record("opened", {
+        afterId: c.id,
+        count: thread.turns?.length,
+        forkedFromId: c.forkedFromId,
+      });
     } catch (err) {
+      this.trace.record("open_failed", {
+        threadId: e.id,
+        afterId: this.chat.id,
+      });
       if (epoch === this.epoch)
         this.error = "打开会话失败。" + explain(err).message;
     } finally {
@@ -774,13 +867,28 @@ export class Account {
     }
     if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
       return;
+    this.trace.begin();
+    const trace = this.trace.current;
+    this.trace.record("before", {
+      beforeId: original,
+      attached: c.attached,
+      status: copy ? "copy" : original ? "resume" : "new",
+    });
+    if (original) this.relatedTrace("before_related", c, trace);
     if (
       c.id &&
       !copy &&
       this.loaded.has(c.id) &&
       this.loaded.get(c.id) !== c.writable
     ) {
-      if (!(await this.connect(true))) return;
+      if (!(await this.connect(true))) {
+        this.trace.record(
+          "send_failed",
+          { beforeId: original, afterId: c.id, status: "disconnected" },
+          trace,
+        );
+        return;
+      }
       if (
         !this.ready ||
         this.busy ||
@@ -944,6 +1052,11 @@ export class Account {
         return;
       }
     } catch (e) {
+      this.trace.record(
+        "send_failed",
+        { beforeId: original, afterId: c.id, turnId: this.turn },
+        trace,
+      );
       if (
         pending &&
         this.submitted === pending &&
@@ -974,6 +1087,7 @@ export class Account {
   private beginTurn(id: string) {
     if (!id || this.turn || !this.submitted) return;
     this.turn = id;
+    this.trace.record("accepted", { afterId: this.chat.id, turnId: id });
     if (this.chat.lastSend) this.chat.lastSend.turnId = id;
     this.doing = "思考中";
     const task = new TurnMonitor(id, this.submittedAt, this.outputBefore);
@@ -998,6 +1112,12 @@ export class Account {
   private finish(turn: Packet) {
     const c = this.chat;
     this.beginTurn(turn.id);
+    this.trace.record("after", {
+      beforeId: c.lastSend?.original,
+      afterId: c.id,
+      turnId: turn.id,
+      status: turn.status,
+    });
     if (c.task && c.task.id === turn.id)
       c.task.finish(turn.status, turn.durationMs);
     if (turn.status === "failed") {
@@ -1085,6 +1205,23 @@ export class Account {
     if (m.method === "hub/disconnected") {
       void this.close(p.reason);
       return;
+    }
+    if (m.method === "thread/started" && this.busy) {
+      this.trace.record(m.method, {
+        threadId: p.thread?.id,
+        forkedFromId: p.thread?.forkedFromId,
+        parentThreadId: p.thread?.parentThreadId,
+      });
+    }
+    if (
+      (m.method === "turn/started" || m.method === "turn/completed") &&
+      (this.submitted || this.turn)
+    ) {
+      this.trace.record(m.method, {
+        threadId: p.threadId,
+        turnId: p.turn?.id,
+        status: p.turn?.status,
+      });
     }
     if (m.method === "thread/closed" && p.threadId) {
       this.loaded.delete(p.threadId);

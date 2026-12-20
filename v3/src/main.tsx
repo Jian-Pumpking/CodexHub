@@ -28,6 +28,7 @@ import {
   Cpu,
   GitFork,
   AppWindow,
+  FileClock,
   Copy,
   Moon,
   Sun,
@@ -344,6 +345,73 @@ function ModelPicker({ account: a }: { account: Account }) {
   );
 }
 
+function TraceDialog({ account }: { account: Account }) {
+  const trace = account.trace;
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function exportFile() {
+    setSaving(true);
+    setMessage("");
+    try {
+      const saved = await invoke<boolean>("export_trace", {
+        data: trace.export(),
+      });
+      setMessage(
+        saved ? "已保存 JSON 日志，可将文件发回排查。" : "已取消导出。",
+      );
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="loginForm">
+      <strong>
+        {account.profile.name} · {trace.count} 条事件
+      </strong>
+      <p>自动记录当前账号最近 500 条会话事件。复现后，等侧栏刷新再导出。</p>
+      <p>
+        包含时间、会话和轮次
+        ID、接口名称、执行结果及相关记录的创建与更新时间。日志保存在本机，不含聊天正文、标题、项目路径、邮箱或登录凭据。
+      </p>
+      {trace.volatile && (
+        <div role="alert" className="error">
+          本机存储不可用，日志可能无法保存或清除。请在关闭窗口前导出。
+        </div>
+      )}
+      <div className="tools">
+        <button
+          disabled={saving || !trace.count}
+          onClick={() => {
+            if (
+              !confirm("清空当前账号的续聊日志？聊天历史和已导出的文件会保留。")
+            )
+              return;
+            trace.clear();
+            setMessage(
+              trace.volatile
+                ? "已清空内存中的日志。"
+                : "已清空当前账号的日志。",
+            );
+          }}
+        >
+          清空日志
+        </button>
+        <div className="grow" />
+        <button
+          className="primary"
+          disabled={saving || !trace.count}
+          onClick={exportFile}
+        >
+          {saving ? "正在导出…" : "导出 JSON 日志"}
+        </button>
+      </div>
+      {message && <p role="status">{message}</p>}
+    </div>
+  );
+}
+
 function App() {
   const [, update] = useState(0),
     [key, select] = useState(profiles[0].key);
@@ -571,6 +639,7 @@ function App() {
     if (v.busy || accounts.size === 1) return;
     if (!confirm("移除账号并清除该标签草稿？本地 Codex 文件将保留。")) return;
     void v.close();
+    v.trace.clear();
     accounts.delete(v.key);
     save();
     if (v === a) select([...accounts.keys()][0]);
@@ -590,8 +659,18 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 11</span>
+        <span className="alpha">Alpha 12</span>
         <div className="grow" />
+        <button
+          title="查看并导出当前账号的续聊日志"
+          onClick={() => {
+            intent.current++;
+            dialog("续聊日志");
+          }}
+        >
+          <FileClock />
+          续聊日志
+        </button>
         <button
           className={"overviewButton" + (waiting ? " attention" : "")}
           onClick={overview}
@@ -1356,7 +1435,9 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal === "会话详情" ? (
+            {modal === "续聊日志" ? (
+              <TraceDialog account={a} />
+            ) : modal === "会话详情" ? (
               <div className="sessionInfo">
                 <p>当前会话 ID　{c.id}</p>
                 {c.lastSend && (
