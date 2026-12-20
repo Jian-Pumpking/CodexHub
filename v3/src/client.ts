@@ -11,6 +11,9 @@ export type Entry = {
   name?: string;
   preview?: string;
   updatedAt: number;
+  createdAt?: number;
+  parentThreadId?: string | null;
+  originator?: string | null;
   forkedFromId?: string | null;
 };
 export type Message = {
@@ -39,44 +42,6 @@ export const title = (e: Entry) => {
     ? "副本 · " + name
     : name;
 };
-// Group display rows only. Every member retains its server ID, draft and history.
-export function historyGroups(list: Entry[], search: string, activeId: string) {
-  const folders = new Map<
-    string,
-    { dir: string; rows: Map<string, Entry[]> }
-  >();
-  const query = search.trim().toLowerCase();
-  const unique = new Map<string, Entry>();
-  for (const item of list) {
-    const old = unique.get(item.id);
-    if (!old || item.updatedAt > old.updatedAt) unique.set(item.id, item);
-  }
-  for (const item of unique.values()) {
-    const label = title(item).trim().replace(/\s+/g, " ");
-    if (!(label + " " + item.cwd).toLowerCase().includes(query)) continue;
-    const path = normalize(item.cwd);
-    if (!folders.has(path))
-      folders.set(path, { dir: item.cwd, rows: new Map() });
-    const rows = folders.get(path)!.rows;
-    const key =
-      !label || label === "未命名会话"
-        ? "id:" + item.id
-        : (item.forkedFromId ? "copy:" : "title:") + label;
-    if (!rows.has(key)) rows.set(key, []);
-    rows.get(key)!.push(item);
-  }
-  return [...folders.values()].map(({ dir, rows }) => ({
-    dir,
-    rows: [...rows].map(([key, members]) => {
-      members.sort(
-        (a, b) =>
-          Number(b.id === activeId) - Number(a.id === activeId) ||
-          b.updatedAt - a.updatedAt,
-      );
-      return { key, members };
-    }),
-  }));
-}
 export type Model = {
   id: string;
   label: string;
@@ -124,13 +89,16 @@ const normalize = (path: string) =>
     .replaceAll("/", "\\")
     .replace(/\\+$/, "")
     .toLowerCase();
+export function sameProject(left: string, right: string) {
+  return normalize(left) === normalize(right);
+}
 export class Conversation {
   id = "";
   name = "新会话";
   draft = "";
   writable = false;
   attached = false;
-  forkNext = false;
+  lastSend?: { method: string; original: string; target: string };
   model = "";
   effort = "";
   savedModel = "";
@@ -485,7 +453,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.9",
+          version: "3.0.0-alpha.10",
         },
       });
       if (this.epoch !== epoch) return false;
@@ -618,6 +586,8 @@ export class Account {
   fresh(dir: string, transferDraft = false) {
     if (this.busy) return;
     const previous = this.chat;
+    // Reselecting the project in the composer is not a New Chat action.
+    if (transferDraft && previous.id && sameProject(previous.dir, dir)) return;
     const k = "new:" + normalize(dir);
     if (!this.cache.has(k))
       this.cache.set(k, Object.assign(new Conversation(dir), this.preference));
@@ -648,7 +618,7 @@ export class Account {
         includeTurns: true,
       });
       if (epoch !== this.epoch) return;
-      if (thread.id !== e.id) throw Error("会话标识不一致");
+      if (!e.id || thread.id !== e.id) throw Error("会话标识不一致");
       const c = this.cache.get(e.id) || new Conversation(thread.cwd);
       c.id = e.id;
       c.name = title({
@@ -662,8 +632,7 @@ export class Account {
         c.model = "";
         c.effort = "";
       }
-      c.forkNext = false;
-      c.dir = thread.cwd;
+      c.dir = thread.cwd || e.cwd;
       c.attached = false;
       c.writable = false;
       c.messages = [];
@@ -716,15 +685,29 @@ export class Account {
       }
     }
   }
-  async send() {
+  send() {
+    return this.submit(false);
+  }
+  async sendCopy(expectedId: string) {
+    if (!expectedId || expectedId !== this.chat.id) return;
+    await this.submit(true);
+  }
+  private async submit(copy: boolean) {
     const c = this.chat,
-      freshThread = !c.id,
+      original = c.id,
+      freshThread = !original,
       text = c.draft;
+    let method = "已连接";
+    if (freshThread && (c.messages.length || c.attached)) {
+      c.sendError = "原会话缺少标识，请重新打开历史记录。";
+      changed();
+      return;
+    }
     if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
       return;
     if (
       c.id &&
-      !c.forkNext &&
+      !copy &&
       this.loaded.has(c.id) &&
       this.loaded.get(c.id) !== c.writable
     ) {
@@ -733,6 +716,7 @@ export class Account {
         !this.ready ||
         this.busy ||
         this.chat !== c ||
+        c.id !== original ||
         c.draft !== text ||
         this.sendBlocked
       )
@@ -748,12 +732,12 @@ export class Account {
     changed();
     let pending: Message | undefined;
     try {
-      if (!c.attached || (c.id && c.forkNext)) {
+      if (!c.attached || copy) {
         // Reopen by server ID, including after a restart. Only an explicit
         // request for a copy may create a second history record.
-        const method = !c.id
+        method = freshThread
           ? "thread/start"
-          : c.forkNext
+          : copy
             ? "thread/fork"
             : "thread/resume";
         if (c.writable) {
@@ -787,7 +771,7 @@ export class Account {
           sandbox: c.writable ? "workspace-write" : "read-only",
           approvalPolicy: "on-request",
           approvalsReviewer: "user",
-          ...(c.id ? { threadId: c.id } : {}),
+          ...(original ? { threadId: original } : {}),
         });
         if (this.epoch !== epoch) return;
         const id = r.thread?.id;
@@ -808,8 +792,8 @@ export class Account {
           r.sandbox?.type !== (c.writable ? "workspaceWrite" : "readOnly") ||
           r.approvalPolicy !== "on-request" ||
           r.approvalsReviewer !== "user" ||
-          (method === "thread/resume" && id !== c.id) ||
-          (method === "thread/fork" && id === c.id)
+          (method === "thread/resume" && id !== original) ||
+          (method === "thread/fork" && id === original)
         )
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
         if (
@@ -831,7 +815,6 @@ export class Account {
           const original = Object.assign(new Conversation(c.dir), c, {
             draft: "",
             attached: false,
-            forkNext: false,
             model: "",
             effort: "",
             messages: [...c.messages],
@@ -849,7 +832,6 @@ export class Account {
           c.task = undefined;
         }
         c.id = id;
-        c.forkNext = false;
         c.savedModel = r.model ?? c.savedModel;
         c.savedEffort = r.reasoningEffort ?? c.savedEffort;
         c.attached = true;
@@ -860,6 +842,9 @@ export class Account {
         throw Error(
           this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
         );
+      if (!c.id || (!copy && original && c.id !== original))
+        throw Error("续聊目标变化，未发送。请重新打开原会话。");
+      c.lastSend = { method, original, target: c.id };
       this.doing = "正在发送";
       this.submittedAt = Date.now();
       this.outputBefore = freshThread ? 0 : c.task?.usage?.total.outputTokens;

@@ -280,34 +280,6 @@ progress {
   background: var(--soft);
   color: var(--accent);
 }
-.historyGroup {
-  display: flex;
-  align-items: center;
-}
-.historyCount {
-  flex: none;
-  gap: 1px;
-  padding: 6px 4px;
-  color: var(--accent);
-  font-size: 12px;
-}
-.historyCount svg {
-  width: 13px;
-}
-.historyGroup .thread {
-  flex: 1;
-  padding-left: 5px;
-}
-.historyOthers {
-  border-left: 1px solid var(--line);
-  margin-left: 15px;
-}
-.historyOthers .thread {
-  padding-left: 12px;
-  color: var(--muted);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
 .empty {
   align-items: center;
   gap: 12px;
@@ -977,7 +949,7 @@ header .nativeButton:hover {
   background: var(--side);
 }
 .composerTools label:hover,
-.sendHint label:hover {
+.sendHint button:hover {
   color: var(--accent);
   background: var(--side);
 }
@@ -1012,7 +984,7 @@ header .nativeButton:hover {
   font-size: 12px;
   color: var(--muted);
 }
-.sendHint label {
+.sendHint button {
   gap: 4px;
   border-radius: 6px;
   padding: 3px 6px;
@@ -1022,12 +994,14 @@ header .nativeButton:hover {
   width: 14px;
   height: 14px;
 }
-.sendHint .forkSelected {
-  font-weight: 600;
-  background: var(--soft);
+.sessionInfo section {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.8;
 }
-.composerTools select:focus-visible,
-.sendHint select:focus-visible {
+.composerTools select:focus-visible {
   outline: 2px solid var(--accent);
   border-radius: 5px;
 }

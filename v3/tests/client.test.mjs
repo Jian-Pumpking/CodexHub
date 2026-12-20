@@ -256,47 +256,6 @@ function prepare(a, text = "  检查这段代码\n") {
   a.cache.delete("new:d:\\src");
 }
 
-test("same titles collapse by project, keeping selected id and latest revision", async () => {
-  const { historyGroups } = await import("../src/client.ts");
-  const old = {
-    id: "old",
-    cwd: "D:/personal",
-    name: "推荐轻量虚拟机方案",
-    updatedAt: 19,
-  };
-  const next = { ...old, id: "new", cwd: "d:\\personal\\", updatedAt: 20 };
-  const list = [
-    next,
-    old,
-    { ...next, updatedAt: 18 },
-    { ...old, id: "other", cwd: "D:/work" },
-  ];
-  const groups = historyGroups(list, "", "");
-  assert.equal(groups.length, 2);
-  assert.equal(groups[0].rows.length, 1);
-  assert.deepEqual(groups[0].rows[0].members, [next, old]);
-  assert.deepEqual(historyGroups(list, "虚拟机", "old")[0].rows[0].members, [
-    old,
-    next,
-  ]);
-  assert.equal(
-    historyGroups(list, "work", "")[0].rows[0].members[0].id,
-    "other",
-  );
-});
-
-test("unrelated unnamed records and explicit copies keep separate rows", async () => {
-  const { historyGroups } = await import("../src/client.ts");
-  const t = { id: "1", cwd: "D:/src", updatedAt: 1 };
-  const list = [
-    t,
-    { ...t, id: "2" },
-    { ...t, id: "3", name: "副本 · 示例" },
-    { ...t, id: "4", name: "示例", forkedFromId: "3" },
-  ];
-  assert.equal(historyGroups(list, "", "")[0].rows.length, 4);
-});
-
 function notify(a, method, fields) {
   a.receive({ method, params: { threadId: "thread", ...fields } });
 }
@@ -510,7 +469,6 @@ test("forked and externally changed history never inherits the original output b
   old.snapshot(snapshot(100), 1000);
   old.finish("completed", 1000);
   a.chat.task = old;
-  a.chat.forkNext = true;
   replyOn(a, (p) => {
     if (p.method === "thread/fork") return setupThread("copy");
     if (p.method === "turn/start") return { turn: { id: "new" } };
@@ -531,7 +489,7 @@ test("forked and externally changed history never inherits the original output b
       };
     return { data: [] };
   });
-  await a.send();
+  await a.sendCopy("thread");
   assert.equal(a.cache.get("thread").task, old);
   assert.notEqual(a.chat.task, old);
   tokens(a, "new", snapshot(300), "copy");
@@ -1470,7 +1428,7 @@ test("opening a historical chat after restart resumes its exact id without a dup
       assert.equal(p.params.model, round ? "override" : undefined);
     }
     assert.equal(a.chat.id, "old");
-    assert.ok(!a.chat.forkNext);
+    assert.equal(a.chat.lastSend.original, a.chat.lastSend.target);
   }
 });
 
@@ -1501,21 +1459,71 @@ test("a refused, busy, or mismatched resume never falls back to forking", async 
   }
 });
 
+test("choosing the same Windows project keeps history and draft; New Chat remains explicit", async () => {
+  const a = account();
+  prepare(a, "keep");
+  const chat = a.chat;
+  a.fresh("d:\\SRC\\", true);
+  assert.equal(a.chat, chat);
+  assert.equal(a.chat.draft, "keep");
+  const calls = replyOn(a, () => ({ turn: { id: "same" } }));
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["turn/start"],
+  );
+  assert.equal(calls[0].params.threadId, "thread");
+  notify(a, "turn/completed", { turn: { id: "same", status: "completed" } });
+  a.fresh("D:/src");
+  assert.equal(a.chat.id, "");
+});
+
+test("failed copy requests cannot change a normal retry to thread/fork", async () => {
+  const a = account();
+  prepare(a, "retry");
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/fork") throw Error("copy not available");
+    if (p.method === "thread/resume") return setupThread("thread");
+    return { turn: { id: "next" } };
+  });
+  await a.sendCopy("another");
+  assert.equal(calls.length, 0);
+  await a.sendCopy("thread");
+  assert.equal(a.chat.draft, "retry");
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/fork", "thread/resume", "turn/start"],
+  );
+  assert.equal(calls.at(-1).params.threadId, "thread");
+});
+
+test("missing id with loaded messages never creates another record", async () => {
+  const a = account();
+  prepare(a);
+  a.chat.id = "";
+  a.chat.attached = false;
+  a.chat.messages = [{ role: "assistant", text: "history" }];
+  const calls = replyOn(a, () => ({}));
+  await a.send();
+  assert.equal(calls.length, 0);
+  assert.match(a.chat.sendError, /缺少标识/);
+});
+
 test("choosing a copy forks once even on an attached chat and preserves the original", async () => {
   const a = account();
   prepare(a, "new branch");
-  a.chat.forkNext = true;
   const calls = replyOn(a, (p) =>
     p.method === "thread/fork" ? setupThread("copy") : { turn: { id: "turn" } },
   );
-  await a.send();
+  await a.sendCopy("thread");
   assert.deepEqual(
     calls.map((p) => p.method),
     ["thread/fork", "turn/start"],
   );
   assert.equal(calls[0].params.threadId, "thread");
   assert.equal(calls[1].params.threadId, "copy");
-  assert.equal(a.chat.forkNext, false);
+  assert.equal(a.chat.lastSend.method, "thread/fork");
   assert.equal(a.cache.get("thread").id, "thread");
   assert.equal(a.cache.get("thread").messages.length, 0);
   assert.equal(title({ name: "同名" }), "同名");
@@ -1525,7 +1533,6 @@ test("choosing a copy forks once even on an attached chat and preserves the orig
 test("a quota interruption after an explicit fork never duplicates that copy on retry", async () => {
   const a = account();
   prepare(a, "later");
-  a.chat.forkNext = true;
   const calls = replyOn(a, (p) => {
     if (p.method === "thread/fork") {
       a.usage.exhaust();
@@ -1534,9 +1541,9 @@ test("a quota interruption after an explicit fork never duplicates that copy on 
     if (p.method === "thread/resume") return setupThread("copy");
     return { turn: { id: "turn" } };
   });
-  await a.send();
+  await a.sendCopy("thread");
   assert.equal(a.chat.id, "copy");
-  assert.ok(!a.chat.forkNext);
+  assert.equal(a.chat.draft, "later");
   assert.equal(a.chat.draft, "later");
   a.usage.update({ primary: { usedPercent: 50 } }, true, true);
   await a.send();

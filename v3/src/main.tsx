@@ -2,7 +2,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
   memo,
-  useMemo,
   useCallback,
   useEffect,
   useState,
@@ -56,10 +55,10 @@ import {
   base,
   changed,
   pick,
+  sameProject,
   title,
   updates,
   type Entry,
-  historyGroups,
   type Profile,
   type Message,
 } from "./client";
@@ -344,72 +343,6 @@ function ModelPicker({ account: a }: { account: Account }) {
   );
 }
 
-function HistoryRow({
-  account,
-  members,
-}: {
-  account: Account;
-  members: Entry[];
-}) {
-  const [expanded, toggle] = useState(false);
-  const [primary, ...others] = members;
-  const hasDraft = others.some((t) => account.cache.get(t.id)?.draft);
-  const row = (t: Entry, nested = false) => {
-    const date = new Date(t.updatedAt * 1000);
-    const when = date.toLocaleString("zh-CN", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-    return (
-      <button
-        key={t.id}
-        disabled={account.busy}
-        title={[title(t), when, t.preview, t.id].filter(Boolean).join("\n")}
-        className={"thread " + (t.id === account.chat.id ? "active" : "")}
-        onClick={() => account.open(t)}
-      >
-        <span>
-          {account.cache.get(t.id)?.draft ? "✎ " : ""}
-          {nested ? when : title(t)}
-        </span>
-        <small>
-          {nested
-            ? t.id.slice(-6)
-            : date.toLocaleDateString("zh-CN", {
-                month: "numeric",
-                day: "numeric",
-              })}
-        </small>
-      </button>
-    );
-  };
-  if (!others.length) return row(primary);
-  return (
-    <>
-      <div className="historyGroup">
-        <button
-          className="historyCount"
-          aria-expanded={expanded}
-          title={expanded ? "收起同名会话" : "查看其他同名会话"}
-          aria-label={title(primary) + "，共 " + members.length + " 条同名会话"}
-          onClick={() => toggle(!expanded)}
-        >
-          {expanded ? <ChevronDown /> : <ChevronRight />}
-          {members.length}
-          {hasDraft && "✎"}
-        </button>
-        {row(primary)}
-      </div>
-      {expanded && (
-        <div className="historyOthers">{others.map((t) => row(t, true))}</div>
-      )}
-    </>
-  );
-}
-
 function App() {
   const [, update] = useState(0),
     [key, select] = useState(profiles[0].key);
@@ -531,14 +464,25 @@ function App() {
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   });
-  const groups = useMemo(
-    () => historyGroups(a.list, a.search, c.id),
-    [a.list, a.search, c.id],
-  );
+  const groups = new Map<string, Entry[]>();
+  for (const t of a.list) {
+    if (
+      !(title(t) + " " + t.cwd).toLowerCase().includes(a.search.toLowerCase())
+    )
+      continue;
+    if (!groups.has(t.cwd)) groups.set(t.cwd, []);
+    groups.get(t.cwd)!.push(t);
+  }
   async function choose() {
     if (a.busy) return;
     const dir = await pick();
     if (!dir || !a.ready || a.busy || a.chat !== c) return;
+    if (
+      c.id &&
+      !sameProject(dir, c.dir) &&
+      !confirm("切换到其他项目会进入新会话，原会话和草稿将保留。确定切换？")
+    )
+      return;
     a.fresh(dir, true);
     input.current?.focus();
   }
@@ -645,7 +589,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 9</span>
+        <span className="alpha">Alpha 10</span>
         <div className="grow" />
         <button
           className={"overviewButton" + (waiting ? " attention" : "")}
@@ -872,8 +816,8 @@ function App() {
                   </span>
                 </button>
               ))}
-            {groups.map(({ dir, rows }) => (
-              <div key={a.key + ":" + dir}>
+            {[...groups].map(([dir, items]) => (
+              <div key={dir}>
                 <div className="folder">
                   <button
                     title={dir}
@@ -902,12 +846,29 @@ function App() {
                   </button>
                 </div>
                 {!collapsed.includes(dir) &&
-                  rows.map(({ key, members }) => (
-                    <HistoryRow key={key} account={a} members={members} />
+                  items.map((t) => (
+                    <button
+                      key={t.id}
+                      disabled={a.busy}
+                      title={title(t)}
+                      className={"thread " + (t.id === c.id ? "active" : "")}
+                      onClick={() => a.open(t)}
+                    >
+                      <span>
+                        {a.cache.get(t.id)?.draft ? "✎ " : ""}
+                        {title(t)}
+                      </span>
+                      <small>
+                        {new Date(t.updatedAt * 1000).toLocaleDateString(
+                          "zh-CN",
+                          { month: "numeric", day: "numeric" },
+                        )}
+                      </small>
+                    </button>
                   ))}
               </div>
             ))}
-            {!groups.length && (
+            {!groups.size && (
               <div className="empty">
                 <MessagesSquare />
                 {a.loading
@@ -1325,9 +1286,7 @@ function App() {
                           ? "正在确认额度"
                           : a.modelUnavailable
                             ? "请重新选择模型"
-                            : c.forkNext
-                              ? "创建副本并发送"
-                              : "发送"
+                            : "发送"
                     }
                     onClick={() => (c.dir ? a.send() : choose())}
                   >
@@ -1341,31 +1300,36 @@ function App() {
               open={() => dialog("会话用量")}
             />
             <div className="sendHint">
+              {c.id && (
+                <button
+                  title="核对会话 ID、来源和最近一次发送目标"
+                  onClick={() => dialog("会话详情")}
+                >
+                  {a.busy ? "会话详情" : "继续原会话"} · {c.id.slice(-6)}
+                </button>
+              )}
               {c.id && !a.busy && (
-                <label
-                  className={c.forkNext ? "forkSelected" : ""}
-                  title="创建副本会新增一条会话记录，项目目录保持不变"
+                <button
+                  disabled={!c.draft.trim() || a.sendBlocked}
+                  title="仅本次在副本中发送，会新增一条记录"
+                  onClick={() => {
+                    const id = c.id;
+                    if (
+                      confirm(
+                        "将创建一条新的会话记录，并把本次提问发送到副本。确定创建？",
+                      )
+                    )
+                      void a.sendCopy(id);
+                  }}
                 >
                   <GitFork />
-                  <select
-                    aria-label="续聊方式"
-                    value={c.forkNext ? "fork" : "resume"}
-                    onChange={(e) => {
-                      c.forkNext = e.target.value === "fork";
-                      changed();
-                    }}
-                  >
-                    <option value="resume">继续原会话</option>
-                    <option value="fork">创建副本</option>
-                  </select>
-                </label>
+                  另建副本并发送
+                </button>
               )}
               <span>
                 {a.turn
                   ? "当前任务进行中 · 草稿不会自动发送"
-                  : c.forkNext
-                    ? "发送时会新增一条会话记录"
-                    : "Enter 发送 · Shift + Enter 换行"}
+                  : "Enter 发送 · Shift + Enter 换行"}
               </span>
             </div>
           </footer>
@@ -1391,7 +1355,51 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal === "会话用量" ? (
+            {modal === "会话详情" ? (
+              <div className="sessionInfo">
+                <p>当前会话 ID　{c.id}</p>
+                {c.lastSend && (
+                  <p>
+                    本窗口最近一次提交
+                    <br />
+                    {c.lastSend.method}　{c.lastSend.original || "新会话"}
+                    <br />
+                    turn/start　{c.lastSend.target}
+                  </p>
+                )}
+                {a.list
+                  .filter(
+                    (t) =>
+                      t.id === c.id ||
+                      (sameProject(t.cwd, c.dir) &&
+                        title(t).replace(/^副本 · /, "") ===
+                          c.name.replace(/^副本 · /, "")),
+                  )
+                  .map((t) => (
+                    <section key={t.id}>
+                      <b>
+                        {t.id === c.id ? "当前记录" : "同名记录"} ·{" "}
+                        {t.originator || "来源未知"}
+                      </b>
+                      <div>ID　{t.id}</div>
+                      {t.forkedFromId && <div>副本来源　{t.forkedFromId}</div>}
+                      {t.parentThreadId && (
+                        <div>父任务　{t.parentThreadId}</div>
+                      )}
+                      {t.createdAt && (
+                        <div>
+                          创建于{" "}
+                          {new Date(t.createdAt * 1000).toLocaleString("zh-CN")}
+                        </div>
+                      )}
+                      <div>
+                        更新于{" "}
+                        {new Date(t.updatedAt * 1000).toLocaleString("zh-CN")}
+                      </div>
+                    </section>
+                  ))}
+              </div>
+            ) : modal === "会话用量" ? (
               <UsageDetails task={a.busy && !a.turn ? undefined : c.task} />
             ) : modal === "本轮改动" ? (
               <pre>{c.diff}</pre>
