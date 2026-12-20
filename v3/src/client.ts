@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { Usage, explain, quotaMessage } from "./usage.ts";
+import { activity, TurnMonitor, outcomes } from "./monitor.ts";
 export type Profile = { key: string; name: string; home: string };
 type Packet = Record<string, any>;
 export type Entry = {
@@ -97,6 +98,7 @@ export class Conversation {
   savedModel = "";
   savedEffort = "";
   diff = "";
+  task?: TurnMonitor;
   sendError = "";
   failures = new Map<string, string>();
   messages: Message[] = [];
@@ -276,6 +278,10 @@ export class Account {
     }
   }
   private submitted?: Message;
+  private submittedAt = 0;
+  private outputBefore?: number;
+  private earlyPlan?: Packet;
+  private earlyUsage?: Packet;
   private turnError?: Packet;
   private checkedReset?: number;
   get canCompose() {
@@ -384,10 +390,12 @@ export class Account {
     this.quotaChecking = false;
     this.quotaError = "";
     this.submitted = this.turnError = undefined;
+    this.earlyPlan = this.earlyUsage = undefined;
     for (const m of this.chat.messages) m.streaming = false;
     for (const c of new Set([this.chat, ...this.cache.values()])) {
       c.attached = false;
       c.writable = false;
+      c.task = undefined;
     }
     for (const call of this.calls.values()) call.reject(Error("已断开"));
     this.calls.clear();
@@ -439,7 +447,7 @@ export class Account {
         clientInfo: {
           name: "codex_hub",
           title: "Codex Hub",
-          version: "3.0.0-alpha.7",
+          version: "3.0.0-alpha.8",
         },
       });
       if (this.epoch !== epoch) return false;
@@ -621,6 +629,19 @@ export class Account {
       c.attached = false;
       c.writable = false;
       c.messages = [];
+      const last = thread.turns?.at(-1);
+      if (c.task && (last?.id !== c.task.id || last.status !== c.task.outcome))
+        c.task = undefined;
+      if (
+        !c.task &&
+        last?.id &&
+        Object.hasOwn(outcomes, last.status) &&
+        Number.isSafeInteger(last.durationMs) &&
+        last.durationMs >= 0
+      ) {
+        c.task = new TurnMonitor(last.id, 0);
+        c.task.finish(last.status, last.durationMs);
+      }
       for (const t of thread.turns || []) {
         if (t.status === "completed" || t.status === "interrupted")
           c.failures.delete(t.id);
@@ -659,6 +680,7 @@ export class Account {
   }
   async send() {
     const c = this.chat,
+      freshThread = !c.id,
       text = c.draft;
     if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
       return;
@@ -779,7 +801,14 @@ export class Account {
             writable: false,
           });
           this.cache.set(c.id, original);
+          c.task = undefined;
           if (!c.name.startsWith("副本 · ")) c.name = "副本 · " + c.name;
+        } else if (
+          r.thread.turns?.length &&
+          r.thread.turns.at(-1).id !== c.task?.id
+        ) {
+          // A native client may have added turns while Hub was away.
+          c.task = undefined;
         }
         c.id = id;
         c.forkNext = false;
@@ -794,6 +823,8 @@ export class Account {
           this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
         );
       this.doing = "正在发送";
+      this.submittedAt = Date.now();
+      this.outputBefore = freshThread ? 0 : c.task?.usage?.total.outputTokens;
       pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
@@ -806,15 +837,13 @@ export class Account {
       });
       if (this.epoch !== epoch || this.submitted !== pending) return;
       if (!r.turn?.id) throw Error("未收到运行标识");
+      if (this.turn && this.turn !== r.turn.id) return;
+      this.beginTurn(r.turn.id);
       if (c.model) c.savedModel = c.model;
       if (c.effort) c.savedEffort = c.effort;
       if (["failed", "completed", "interrupted"].includes(r.turn.status)) {
         this.finish(r.turn);
         return;
-      }
-      if (this.busy && !this.turn) {
-        this.turn = r.turn.id;
-        this.doing = "思考中";
       }
     } catch (e) {
       if (
@@ -834,6 +863,7 @@ export class Account {
         c.sendError = failure.message;
         if (!this.turn) {
           this.submitted = undefined;
+          this.earlyPlan = this.earlyUsage = undefined;
           this.busy = false;
           this.doing = "";
           if (!pending) c.attached = false;
@@ -842,6 +872,18 @@ export class Account {
     } finally {
       changed();
     }
+  }
+  private beginTurn(id: string) {
+    if (!id || this.turn || !this.submitted) return;
+    this.turn = id;
+    this.doing = "思考中";
+    const task = new TurnMonitor(id, this.submittedAt, this.outputBefore);
+    task.record(this.doing);
+    if (this.earlyPlan?.turnId === id) task.setPlan(this.earlyPlan.plan);
+    if (this.earlyUsage?.turnId === id)
+      task.snapshot(this.earlyUsage.tokenUsage);
+    this.earlyPlan = this.earlyUsage = undefined;
+    this.chat.task = task;
   }
   private markFailed(message: string, turnId?: string) {
     const c = this.chat,
@@ -856,6 +898,9 @@ export class Account {
   }
   private finish(turn: Packet) {
     const c = this.chat;
+    this.beginTurn(turn.id);
+    if (c.task && c.task.id === turn.id)
+      c.task.finish(turn.status, turn.durationMs);
     if (turn.status === "failed") {
       const failure = explain(this.turnError ?? turn.error);
       if (failure.quota) this.usage.exhaust();
@@ -908,7 +953,10 @@ export class Account {
         id: req.id,
         result: { decision: allow ? "accept" : "decline" },
       });
-      if (this.deciding === req) this.resolveApproval(req);
+      if (this.deciding === req) {
+        this.chat.task?.record(allow ? "已允许本次" : "已拒绝本次");
+        this.resolveApproval(req);
+      }
     } catch (e) {
       if (this.deciding === req) {
         this.deciding = undefined;
@@ -976,6 +1024,7 @@ export class Account {
       ) {
         if (this.approval.some((item) => item.id === m.id)) return;
         this.approval.push(m);
+        if (this.turn) c.task?.record("等待审批");
         changed();
       } else
         void this.write({
@@ -984,32 +1033,66 @@ export class Account {
         }).catch(() => {});
       return;
     }
+    if (
+      this.submitted &&
+      !this.turn &&
+      p.threadId === c.id &&
+      p.turnId &&
+      p.turnId !== c.task?.id
+    ) {
+      // Notifications can race the turn/start reply. Hold just the latest
+      // snapshots until the server confirms which turn belongs to this send.
+      if (m.method === "thread/tokenUsage/updated") {
+        this.earlyUsage = p;
+        return;
+      }
+      if (m.method === "turn/plan/updated") {
+        this.earlyPlan = p;
+        return;
+      }
+    }
+    if (m.method === "thread/tokenUsage/updated") {
+      // The last snapshot may arrive just after completion or a tab change.
+      const target = c.id === p.threadId ? c : this.cache.get(p.threadId);
+      if (
+        !this.ready ||
+        !target?.task ||
+        target.id !== p.threadId ||
+        target.task.id !== p.turnId ||
+        (target === c && this.submitted && !this.turn)
+      )
+        return;
+      target.task.snapshot(p.tokenUsage);
+      if (target === c) changed();
+      return;
+    }
     if (!running || !c.id || c.id !== p.threadId) return;
     const turn = p.turnId || p.turn?.id;
     if (this.turn && turn && this.turn !== turn) return;
+    if (!this.turn && turn && c.task?.id === turn) return;
     switch (m.method) {
       case "error":
-        if (!p.willRetry) {
+        if (p.willRetry) {
+          this.doing = "正在重试";
+          if (this.turn) c.task?.record(this.doing);
+        } else {
           this.turnError = p.error;
           if (explain(p.error).quota) this.usage.exhaust();
         }
         break;
       case "turn/started":
-        this.turn = turn;
-        this.doing = "思考中";
+        this.beginTurn(turn);
+        break;
+      case "turn/plan/updated":
+        if (!this.turn || turn !== this.turn) return;
+        c.task?.setPlan(p.plan);
         break;
       case "turn/diff/updated":
         c.diff = p.diff;
         break;
       case "item/started":
-        this.doing =
-          (
-            {
-              commandExecution: "执行命令",
-              fileChange: "修改文件",
-              agentMessage: "正在回复",
-            } as Record<string, string>
-          )[p.item.type] || "处理中";
+        this.doing = activity(p.item?.type);
+        if (this.turn) c.task?.record(this.doing);
         break;
       case "item/agentMessage/delta":
       case "item/completed": {
@@ -1025,12 +1108,15 @@ export class Account {
         line.text = p.item?.text ?? line.text + p.delta;
         line.streaming = m.method === "item/agentMessage/delta";
         if (line.streaming) {
+          this.doing = "正在回复";
+          if (this.turn) c.task?.record(this.doing);
           streamChanged();
           return;
         }
         break;
       }
       case "turn/completed":
+        if (!p.turn?.id || !Object.hasOwn(outcomes, p.turn.status)) return;
         this.finish(p.turn);
         break;
       default:

@@ -14,6 +14,7 @@ import gfm from "remark-gfm";
 import {
   ArrowUp,
   ArrowDown,
+  Blend,
   Square,
   ChevronDown,
   ChevronRight,
@@ -60,6 +61,13 @@ import {
   type Profile,
   type Message,
 } from "./client";
+import {
+  Elapsed,
+  Metrics,
+  TaskPanel,
+  UsageDetails,
+  status,
+} from "./MonitorPanel";
 import "./style.css";
 
 const profiles: Profile[] = JSON.parse(localStorage.hubProfiles || "null") || [
@@ -341,6 +349,7 @@ function App() {
     c = a.chat,
     all = [...accounts.values()];
   const [dark, theme] = useState(localStorage.hubTheme === "dark"),
+    [glow, setGlow] = useState(localStorage.hubSurface !== "plain"),
     [panel, show] = useState(true);
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
@@ -416,6 +425,17 @@ function App() {
   useEffect(() => {
     if (!jump && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [c.messages.length, c.messages.at(-1)?.text]);
+  useLayoutEffect(() => {
+    const el = log.current;
+    if (jump || !el) return;
+    // Expanding a plan or receiving an approval changes the reading area
+    // without necessarily adding a message. Follow only when at the end.
+    const resize = new ResizeObserver(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    resize.observe(el);
+    return () => resize.disconnect();
+  }, [jump]);
   useEffect(() => {
     if (input.current) {
       input.current.style.height = "auto";
@@ -549,53 +569,45 @@ function App() {
     dialog("");
   }
   const approval = a.approval[0];
-  const status = (v: Account) =>
-    v.approval.length
-      ? "待审批"
-      : v.doing || (v.ready && v.quotaBlocked ? "额度已用完" : v.status);
+  const waiting = all.reduce((n, v) => n + v.approval.length, 0);
+  const running = all.filter((v) => v.turn).length;
   return (
-    <main className={dark ? "dark" : ""}>
-      <nav inert={!!modal}>
+    <main
+      className={[
+        dark ? "dark" : "",
+        glow ? "glow" : "plain",
+        all.indexOf(a) % 2 === 1 ? "jade" : "",
+      ].join(" ")}
+    >
+      <div className="brandBar" inert={!!modal}>
         <Logo />
-        {all.map((v, i) => (
-          <button
-            key={v.key}
-            className={"avatar " + (a === v ? "picked" : "")}
-            style={{ background: colors[i % colors.length] }}
-            title={
-              v.profile.name +
-              " · " +
-              status(v) +
-              (v.ready && v.quota !== undefined
-                ? " · 剩余 " + v.quota + "%"
-                : "")
-            }
-            onClick={() => {
-              v.unread = false;
-              void enter(v);
-            }}
-          >
-            {letter(v)}
-            <i
-              className={
-                v.approval.length || (v.ready && v.quotaBlocked)
-                  ? "warn"
-                  : v.busy
-                    ? "busy"
-                    : v.ready
-                      ? "online"
-                      : ""
-              }
-            />
-            {v.unread && a !== v && <em />}
-          </button>
-        ))}
-        <button title="添加账号" onClick={() => manage()}>
-          <Plus />
-        </button>
+        <strong>Codex Hub</strong>
+        <span className="alpha">Alpha 8</span>
         <div className="grow" />
         <button
-          title="切换主题"
+          className={"overviewButton" + (waiting ? " attention" : "")}
+          onClick={overview}
+          title="账号管理"
+        >
+          <CircleUserRound />
+          账号管理 · {all.filter((v) => v.ready).length} 个在线
+          {running > 0 && " · " + running + " 个任务"}
+          {waiting > 0 && " · " + waiting + " 项待审批"}
+        </button>
+        <button
+          className="surfaceSwitch"
+          aria-pressed={glow}
+          title={glow ? "切换到轻量主题" : "切换到柔光主题"}
+          onClick={() => {
+            localStorage.hubSurface = glow ? "plain" : "glow";
+            setGlow(!glow);
+          }}
+        >
+          <Blend />
+          {glow ? "柔光主题" : "轻量主题"}
+        </button>
+        <button
+          title={dark ? "切换到浅色" : "切换到深色"}
           onClick={() => {
             localStorage.hubTheme = dark ? "light" : "dark";
             theme(!dark);
@@ -603,19 +615,116 @@ function App() {
         >
           {dark ? <Sun /> : <Moon />}
         </button>
-        <button title="账号管理" onClick={overview}>
-          <CircleUserRound />
-        </button>
-      </nav>
+      </div>
+      {!panel && (
+        <nav inert={!!modal}>
+          {all.map((v, i) => (
+            <button
+              key={v.key}
+              className={"avatar " + (a === v ? "picked" : "")}
+              style={{ background: colors[i % colors.length] }}
+              title={
+                v.profile.name +
+                " · " +
+                status(v) +
+                (v.ready && v.quota !== undefined
+                  ? " · 剩余 " + v.quota + "%"
+                  : "")
+              }
+              onClick={() => {
+                v.unread = false;
+                void enter(v);
+              }}
+            >
+              {letter(v)}
+              <i
+                className={
+                  v.approval.length || (v.ready && v.quotaBlocked)
+                    ? "warn"
+                    : v.busy
+                      ? "busy"
+                      : v.ready
+                        ? "online"
+                        : ""
+                }
+              />
+              {v.unread && a !== v && <em />}
+            </button>
+          ))}
+          <button title="添加账号" onClick={() => manage()}>
+            <Plus />
+          </button>
+        </nav>
+      )}
       {panel && (
         <aside inert={!!modal}>
-          <button className="identity" onClick={overview}>
-            <span>
-              <strong>{a.profile.name}</strong>
-              <small>{a.email || status(a)}</small>
-            </span>
-            <ChevronDown />
-          </button>
+          <div className="label accountsTitle">
+            账号与任务
+            <button title="添加账号" onClick={() => manage()}>
+              <Plus />
+            </button>
+          </div>
+          <div className="profiles" role="group" aria-label="切换账号">
+            {all.map((v, i) => {
+              const alert =
+                v.approval.length > 0 ||
+                (v.ready &&
+                  (v.quotaBlocked || v.chat.task?.outcome === "failed"));
+              return (
+                <button
+                  key={v.key}
+                  className={"profile" + (i % 2 ? " jade" : " indigo")}
+                  aria-pressed={a === v}
+                  title={[v.profile.name, v.email, v.turn && v.chat.name]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  onClick={() => void enter(v)}
+                >
+                  <b
+                    className="avatar"
+                    style={{ background: colors[i % colors.length] }}
+                  >
+                    {letter(v)}
+                    {v.unread && a !== v && <em />}
+                  </b>
+                  <span className="profileName">
+                    <strong>{v.profile.name}</strong>
+                    {a === v && <Check />}
+                  </span>
+                  <small>
+                    {!v.ready
+                      ? v.email || (v.needsLogin ? "点击登录" : "点击连接")
+                      : v.quota !== undefined
+                        ? "额度剩余 " + v.quota + "%"
+                        : v.quotaChecking
+                          ? "查询额度…"
+                          : v.plan || "暂无额度"}
+                  </small>
+                  <span
+                    className={
+                      "taskState " +
+                      (alert
+                        ? "attention"
+                        : v.busy
+                          ? "working"
+                          : v.ready
+                            ? "connected"
+                            : "")
+                    }
+                  >
+                    <i />
+                    <span>{status(v)}</span>
+                    {v.ready && v.chat.task && (!v.busy || v.turn) && (
+                      <>
+                        {" "}
+                        · <Elapsed task={v.chat.task} />
+                      </>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
           {a.ready && (
             <div className="quota">
               <button
@@ -623,15 +732,9 @@ function App() {
                 onClick={overview}
                 title="查看所有账号的额度与重置时间"
               >
-                <span>{a.plan || "ChatGPT"}</span>
-                {a.quota !== undefined ? (
-                  <>
-                    <progress max="100" value={a.quota} />
-                    剩余 {a.quota}%
-                  </>
-                ) : (
-                  "额度详情"
-                )}
+                <span>{a.email || a.plan || "ChatGPT"}</span>
+                额度详情
+                <ChevronDown />
               </button>
               <button
                 title="刷新额度"
@@ -645,7 +748,7 @@ function App() {
           )}
           <button
             className="new"
-            disabled={a.busy}
+            disabled={!a.ready || a.busy}
             onClick={() => {
               a.fresh(c.dir);
               input.current?.focus();
@@ -816,10 +919,14 @@ function App() {
             )}{" "}
             原生窗口
           </button>
-          <button onClick={overview}>
-            <i className={a.ready ? "online" : ""} />
-            {a.profile.name} · {status(a)}
-          </button>
+          {!panel && (
+            <button onClick={overview}>
+              <i className={a.ready ? "online" : ""} />
+              <span>
+                {a.profile.name} · {status(a)}
+              </span>
+            </button>
+          )}
         </header>
         {a.nativeThread !== null &&
           (!a.nativeThread || c.id === a.nativeThread) && (
@@ -1033,10 +1140,13 @@ function App() {
             )}
             {approval && (
               <div className="approval">
-                <strong>
+                <strong title={a.email}>
                   {approval.method.includes("fileChange")
                     ? "请求修改文件"
                     : "请求执行命令"}
+                  {" · " + a.profile.name}
+                  {a.approval.length > 1 &&
+                    "（共 " + a.approval.length + " 项）"}
                 </strong>
                 <pre>
                   {[
@@ -1072,12 +1182,7 @@ function App() {
                 </button>
               </div>
             )}
-            {a.busy && (
-              <div className="activity">
-                <LoaderCircle className="spin" />
-                {a.doing}
-              </div>
-            )}
+            <TaskPanel account={a} key={key + ":" + c.id + ":" + c.task?.id} />
             {!a.modelsLoading && (a.modelsError || a.modelUnavailable) && (
               <div role="status" className="quotaAlert">
                 <span>
@@ -1185,6 +1290,10 @@ function App() {
                 )}
               </div>
             </div>
+            <Metrics
+              task={a.busy && !a.turn ? undefined : c.task}
+              open={() => dialog("会话用量")}
+            />
             <div className="sendHint">
               {c.id && !a.busy && (
                 <label
@@ -1236,7 +1345,9 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal === "本轮改动" ? (
+            {modal === "会话用量" ? (
+              <UsageDetails task={a.busy && !a.turn ? undefined : c.task} />
+            ) : modal === "本轮改动" ? (
               <pre>{c.diff}</pre>
             ) : modal === "账号管理" ? (
               <>

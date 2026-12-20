@@ -3,16 +3,19 @@
 }
 main {
   --bg: #fff;
-  --side: #f7f8fb;
+  --side: #f4f5fa;
   --rail: #f0f1f6;
   --ink: #222331;
-  --muted: #737887;
-  --line: #e6e7ee;
-  --accent: #6651d9;
-  --soft: #eeeafd;
+  --muted: #62667b;
+  --line: #e1e3ee;
+  --indigo: #6046c7;
+  --jade: #0b7466;
+  --warm: #9d5909;
+  --solid: #6850ce;
   --hover: #e9ebf2;
   --green: #22ad86;
-  display: flex;
+  display: grid;
+  grid-template: 54px minmax(0, 1fr) / auto minmax(0, 1fr);
   background: var(--bg);
   color: var(--ink);
   font:
@@ -24,14 +27,15 @@ main {
   color-scheme: light;
 }
 main.dark {
-  --bg: #191a20;
-  --side: #15161b;
+  --bg: #22232f;
+  --side: #181923;
   --rail: #101116;
   --ink: #eef0fa;
   --muted: #a2a6b5;
-  --line: #30313b;
-  --accent: #b3a3ff;
-  --soft: #30294d;
+  --line: #393a4a;
+  --indigo: #baaaff;
+  --jade: #69d9bf;
+  --warm: #f5be69;
   --hover: #282932;
   color-scheme: dark;
 }
@@ -113,7 +117,6 @@ kbd,
 kbd,
 .label button,
 .thread small,
-.identity svg,
 .card span + button {
   margin-left: auto;
 }
@@ -160,11 +163,6 @@ nav {
   background: var(--rail);
   overflow: auto;
 }
-nav > svg {
-  width: 34px;
-  height: 34px;
-  margin-bottom: 14px;
-}
 nav button > svg {
   width: 20px;
   height: 20px;
@@ -203,20 +201,13 @@ nav button {
   border-radius: 100%;
 }
 aside {
-  width: clamp(244px, 22vw, 316px);
+  width: clamp(248px, 22vw, 306px);
   background: var(--side);
-  padding: 10px 13px 16px;
-  gap: 12px;
-}
-.identity {
-  text-align: left;
-  min-height: 54px;
-}
-.identity strong {
-  font-size: 16px;
+  padding: 6px 13px 10px;
+  gap: 9px;
 }
 .quota {
-  padding: 0 10px 6px;
+  padding: 0 5px;
 }
 progress {
   width: 30%;
@@ -253,7 +244,7 @@ progress {
 }
 .label {
   padding-left: 9px;
-  margin-bottom: -12px;
+  margin-bottom: -9px;
 }
 .tree {
   overflow-y: auto;
@@ -304,9 +295,11 @@ progress {
 .workspace {
   flex: 1;
   min-width: 0;
+  position: relative;
+  isolation: isolate;
 }
 header {
-  height: 60px;
+  height: 52px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--line);
   padding: 0 20px;
@@ -402,8 +395,11 @@ footer,
   margin: 0 auto;
 }
 footer {
-  padding: 10px 0 16px;
+  padding: 8px 0 10px;
   position: relative;
+  flex-shrink: 0;
+  max-height: 72vh;
+  overflow-y: auto;
 }
 footer > small {
   text-align: center;
@@ -424,8 +420,8 @@ textarea {
   width: 100%;
   resize: none;
   display: block;
-  min-height: 74px;
-  max-height: 24vh;
+  min-height: 62px;
+  max-height: 19vh;
   padding: 6px 8px;
   font-size: 15px;
 }
@@ -443,14 +439,15 @@ select {
 }
 button.primary,
 button.primary:hover {
-  background: #6651d9;
+  background: var(--solid);
   color: white;
   border-radius: 12px;
 }
 .down {
-  position: absolute;
-  bottom: 100%;
-  left: 48%;
+  position: sticky;
+  top: 0;
+  margin: 0 auto 4px;
+  z-index: 1;
   border: 1px solid var(--line);
   background: var(--bg);
   border-radius: 50%;
@@ -478,16 +475,34 @@ button.primary:hover {
 .approval {
   margin-bottom: 8px;
   background: var(--side);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
 }
-.approval button {
-  display: inline-flex;
+.approval > button {
+  grid-row: 1;
+}
+.approval > strong {
+  grid-area: 1 / 1;
+}
+.approval > .error {
+  grid-column: 1/-1;
 }
 .approval pre {
+  grid-column: 1/-1;
+  margin: 0;
+  background: var(--bg);
   max-height: 16vh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow: auto;
 }
 .messages {
   padding: 20px 0;
+}
+.messages article:last-child {
+  margin-bottom: 0;
 }
 article {
   margin: 10px 0 22px;
@@ -790,9 +805,9 @@ button.linkButton,
   padding-left: 0;
   justify-content: start;
 }
-.quotaOpen progress {
+.quotaOpen span {
   flex: 1;
-  min-width: 20px;
+  text-align: left;
 }
 .accountOverview {
   width: min(550px, 92vw);
@@ -931,6 +946,7 @@ header .nativeButton:hover {
   min-width: 0;
   padding: 6px;
   border-radius: 8px;
+  background: var(--side);
 }
 .composerTools label:hover,
 .sendHint label:hover {
@@ -1008,7 +1024,404 @@ header .nativeButton:hover {
   .workspace header > span {
     max-width: 16%;
   }
-  .workspace header > button:last-child {
+  .workspace header > button:last-child:not(.nativeButton) {
     max-width: 26%;
+  }
+}
+
+main,
+.profile.indigo {
+  --accent: var(--indigo);
+  --soft: color-mix(in srgb, var(--accent) 11%, var(--bg));
+}
+main.jade,
+.profile.jade {
+  --accent: var(--jade);
+  --solid: #117565;
+  --soft: color-mix(in srgb, var(--accent) 11%, var(--bg));
+}
+.brandBar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.brandBar > svg {
+  width: 28px;
+  height: 28px;
+}
+.brandBar strong {
+  font-size: 16px;
+  letter-spacing: -0.35px;
+}
+.alpha {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 2px 7px;
+  background: var(--side);
+  border-radius: 6px;
+}
+.brandBar button {
+  font-size: 13px;
+  color: var(--muted);
+  padding-block: 6px;
+}
+.brandBar .surfaceSwitch {
+  color: var(--accent);
+  background: var(--soft);
+}
+.brandBar .surfaceSwitch:hover {
+  background: var(--hover);
+}
+.brandBar .attention,
+.taskState.attention {
+  color: var(--warm);
+  font-weight: 600;
+}
+.accountsTitle {
+  font-weight: 600;
+}
+.accountsTitle button {
+  color: var(--accent);
+}
+.profiles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 33vh;
+  overflow-y: auto;
+  padding: 2px;
+  margin: 0 -2px;
+  flex-shrink: 0;
+}
+.profile {
+  flex: none;
+  text-align: left;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 1px 10px;
+  padding: 9px 12px;
+  background: var(--bg);
+  border-radius: 14px;
+  border: 1px solid var(--line);
+}
+.profile:hover {
+  border-color: var(--accent);
+}
+.profile[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--soft);
+}
+.profile .avatar {
+  grid-row: span 2;
+}
+.profileName,
+.taskState {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.profileName svg {
+  color: var(--accent);
+  width: 14px;
+  height: 14px;
+}
+.profile small {
+  margin: 0;
+}
+.taskState {
+  margin-top: 5px;
+  grid-column: 1/-1;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.taskState i {
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+}
+.taskState.connected {
+  color: var(--jade);
+}
+.taskState.working {
+  color: var(--accent);
+}
+.taskState time,
+.duration,
+.metrics b,
+.usageDetails dd {
+  font-variant-numeric: tabular-nums;
+}
+.glow .workspace {
+  background:
+    radial-gradient(
+      ellipse at 85% 12%,
+      color-mix(in srgb, var(--accent) 14%, transparent),
+      transparent 59%
+    ),
+    radial-gradient(
+      ellipse at 10% 95%,
+      color-mix(in srgb, var(--jade) 10%, transparent),
+      transparent 58%
+    );
+}
+.glow .workspace::before,
+.glow .workspace::after {
+  content: "";
+  z-index: -1;
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(0 21%, 100% 75%, 100% 100%, 79% 100%);
+  background: linear-gradient(
+    35deg,
+    transparent 24%,
+    color-mix(in srgb, var(--accent) 10%, transparent) 83%
+  );
+}
+.glow .workspace::after {
+  clip-path: polygon(15% 100%, 100% 24%, 100% 63%, 62% 100%);
+  background: linear-gradient(
+    135deg,
+    transparent 47%,
+    color-mix(in srgb, var(--indigo) 9%, transparent)
+  );
+}
+.workspace header {
+  border-bottom: none;
+}
+header .nativeButton {
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 5px 10px;
+}
+.composer {
+  border-radius: 16px;
+  border-color: color-mix(in srgb, var(--accent) 33%, var(--line));
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.plain .composer,
+.plain .card {
+  box-shadow: none;
+}
+.plain button {
+  transition: none;
+}
+.taskPanel {
+  --state: var(--accent);
+  background: var(--bg);
+  border: 1px solid color-mix(in srgb, var(--state) 24%, var(--line));
+  border-radius: 12px;
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.taskPanel.waiting,
+.taskPanel.failed {
+  --state: var(--warm);
+}
+.taskPanel.completed {
+  --state: var(--jade);
+}
+.taskSummary {
+  width: 100%;
+  padding: 9px 12px;
+  font-size: 13px;
+  color: var(--state);
+  border-radius: 10px;
+}
+.taskSummary:focus-visible,
+.metrics:focus-visible {
+  outline-offset: -2px;
+}
+.taskTitle {
+  text-align: left;
+  flex: 1;
+}
+.stepCount,
+.duration {
+  color: var(--muted);
+  font-size: 12px;
+}
+.stepCount {
+  background: var(--side);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+.taskSummary[aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+.taskDetails {
+  padding: 8px 14px 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  max-height: 18vh;
+  overflow: auto;
+}
+.taskDetails ol {
+  padding: 0;
+  margin: 0 0 6px;
+}
+.taskDetails li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.taskDetails li svg {
+  width: 14px;
+  height: 14px;
+}
+.taskDetails .currentStep {
+  color: var(--state);
+  font-weight: 600;
+}
+.taskDetails li span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.taskDetails li small {
+  flex-shrink: 0;
+  margin: 0 0 0 auto;
+}
+.metrics {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 8px 6px;
+  margin-top: 3px;
+}
+.metrics span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.metrics b {
+  font-weight: 600;
+  color: var(--ink);
+}
+.metrics svg {
+  width: 15px;
+  height: 15px;
+}
+.contextRing {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  mask: radial-gradient(circle, transparent 42%, #000 48%);
+}
+.usageDetails h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  margin: 14px 0 8px;
+  font-size: 14px;
+}
+.usageDetails dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+  background: var(--side);
+  padding: 12px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.usageDetails dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 600;
+}
+.usageDetails dt,
+.usageDetails p {
+  color: var(--muted);
+}
+.usageDetails p {
+  margin: 10px 0;
+  line-height: 1.7;
+}
+.sendHint {
+  margin-top: 0;
+}
+@media (max-height: 740px) {
+  .profile {
+    padding-block: 7px;
+  }
+  .taskState {
+    margin-top: 2px;
+  }
+  .composer {
+    padding: 8px;
+  }
+  textarea {
+    min-height: 52px;
+  }
+  footer {
+    padding-block: 4px;
+  }
+  .metrics {
+    padding-block: 5px;
+  }
+  .approval {
+    padding: 8px 12px;
+  }
+  .approval pre {
+    padding: 6px 8px;
+    max-height: 13vh;
+  }
+  .approval button {
+    padding-block: 5px;
+  }
+  footer:has(.approval) .sendHint {
+    display: none;
+  }
+  footer:has(.approval) .taskDetails {
+    max-height: 16vh;
+  }
+  .messages {
+    padding-block: 6px;
+  }
+  article {
+    margin: 6px 0 10px;
+  }
+  article > button {
+    padding: 3px;
+  }
+  .taskDetails li {
+    padding: 1px 0;
+  }
+  .taskDetails ol {
+    margin: 0;
+  }
+  .taskDetails {
+    padding-block: 5px;
+  }
+}
+@media (max-width: 980px) {
+  .metrics {
+    gap: 6px;
+    padding-inline: 3px;
+  }
+  .metrics .metricTotal svg {
+    display: none;
+  }
+  .composerTools .chooseDir {
+    max-width: 17%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+  button {
+    transition: none;
   }
 }

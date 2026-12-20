@@ -260,6 +260,254 @@ function notify(a, method, fields) {
   a.receive({ method, params: { threadId: "thread", ...fields } });
 }
 
+const { TurnMonitor, elapsed } = await import("../src/monitor.ts");
+function snapshot(outputTokens = 200, totalTokens = 3600) {
+  const last = {
+    inputTokens: 1000,
+    cachedInputTokens: 820,
+    outputTokens: 100,
+    reasoningOutputTokens: 40,
+    totalTokens,
+  };
+  return {
+    last,
+    total: { ...last, outputTokens, totalTokens: outputTokens + 5000 },
+    modelContextWindow: 10000,
+  };
+}
+function tokens(a, id, data, threadId = "thread") {
+  notify(a, "thread/tokenUsage/updated", {
+    threadId,
+    turnId: id,
+    tokenUsage: data,
+  });
+}
+
+test("context and cache use the latest call, output speed uses only this turn, and clocks freeze", () => {
+  const task = new TurnMonitor("new", 1000, 100);
+  task.snapshot(snapshot(), 3000);
+  assert.equal(task.context, 36);
+  assert.equal(task.cacheRate, 82);
+  assert.equal(task.speed, 50);
+  task.snapshot(snapshot(), 3000);
+  assert.equal(task.usage.total.outputTokens, 200);
+  assert.equal(task.usage.total.totalTokens, 5200);
+  assert.equal(elapsed(task.time(62000)), "01:01");
+  assert.equal(elapsed(task.time(3662000)), "01:01:01");
+  task.finish("completed", 4000);
+  assert.equal(task.time(99000), 4000);
+  assert.equal(task.speed, 25);
+  task.snapshot(snapshot(220), 200000);
+  assert.equal(task.speed, 30);
+});
+
+test("unknown, invalid and zero denominators never produce invented percentages or an infinite speed", () => {
+  const task = new TurnMonitor("id", 1000, 100);
+  task.snapshot(null);
+  assert.equal(task.usage, undefined);
+  task.snapshot(
+    {
+      last: { inputTokens: 0, cachedInputTokens: 0, totalTokens: 0 },
+      total: { outputTokens: 900 },
+      modelContextWindow: null,
+    },
+    1000,
+  );
+  assert.equal(task.context, undefined);
+  assert.equal(task.cacheRate, undefined);
+  assert.equal(task.speed, undefined);
+  task.snapshot(
+    {
+      last: { inputTokens: 210, cachedInputTokens: 220, totalTokens: -4 },
+      total: { totalTokens: 1000, outputTokens: 25 },
+      modelContextWindow: 0,
+    },
+    2000,
+  );
+  assert.equal(task.cacheRate, undefined);
+  assert.equal(task.context, undefined);
+  assert.equal(task.speed, undefined);
+  task.snapshot(snapshot(900, 20000), 2500);
+  assert.equal(task.context, 100);
+  task.snapshot({ last: {}, total: {} });
+  assert.equal(task.context, 100);
+});
+
+test("equal thread and turn ids stay independent across accounts, approvals, plans and stale epochs", async () => {
+  const a = account(),
+    b = account("B");
+  prepare(a);
+  prepare(b);
+  write = (p, key) =>
+    accounts
+      .get(key)
+      .receive({
+        id: p.id,
+        result:
+          p.method === "turn/start" ? { turn: { id: "turn" } } : { data: [] },
+      });
+  await Promise.all([a.send(), b.send()]);
+  a.usage.update({ primary: { usedPercent: 32 } }, true, true);
+  tokens(a, "turn", snapshot());
+  tokens(b, "turn", snapshot(340, 8400));
+  notify(a, "turn/plan/updated", {
+    turnId: "turn",
+    plan: [
+      { status: "completed", step: "read" },
+      { status: "inProgress", step: "verify" },
+      null,
+      { status: "fake", step: "ignore" },
+    ],
+  });
+  notify(a, "item/started", {
+    turnId: "turn",
+    item: { type: "commandExecution", command: "not part of the timeline" },
+  });
+  approval(b, 10);
+  notify(a, "turn/plan/updated", { turnId: "stale", plan: [] });
+  tokens(a, "stale", snapshot(900, 9800));
+  tokens(a, "turn", snapshot(900, 9800), "other");
+  await emit("codex", {
+    key: a.key,
+    epoch: "stale",
+    msg: {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread",
+        turnId: "turn",
+        tokenUsage: snapshot(900, 9800),
+      },
+    },
+  });
+  assert.equal(a.quota, 68);
+  assert.equal(a.chat.task.context, 36);
+  assert.equal(b.chat.task.context, 84);
+  assert.deepEqual(
+    a.chat.task.plan.map((p) => p.step),
+    ["read", "verify"],
+  );
+  assert.deepEqual(b.chat.task.plan, []);
+  assert.deepEqual(a.chat.task.recent, ["思考中", "执行命令"]);
+  assert.equal(b.chat.task.recent.at(-1), "等待审批");
+  assert.equal(a.approval.length, 0);
+  notify(a, "turn/completed", {
+    turn: { id: "turn", status: "completed", durationMs: 134000 },
+  });
+  assert.equal(a.chat.task.outcome, "completed");
+  assert.equal(b.chat.task.outcome, undefined);
+  assert.equal(b.approval.length, 1);
+  await b.close();
+  assert.equal(b.chat.task, undefined);
+  assert.equal(a.chat.task.duration, 134000);
+});
+
+test("fresh turns, early start notifications and late usage use one clock and reset the plan per turn", async () => {
+  const a = account();
+  a.fresh("D:/src");
+  a.chat.draft = "one";
+  let id = "one";
+  replyOn(a, (p) => {
+    if (p.method === "thread/start") return setupThread("thread");
+    if (p.method === "turn/start") {
+      notify(a, "turn/started", { turn: { id } });
+      notify(a, "turn/plan/updated", {
+        turnId: id,
+        plan: [{ step: id, status: "inProgress" }],
+      });
+      return { turn: { id } };
+    }
+    return { data: [] };
+  });
+  await a.send();
+  notify(a, "turn/completed", {
+    turn: { id, status: "completed", durationMs: 5000 },
+  });
+  tokens(a, id, snapshot(100));
+  assert.equal(a.chat.task.speed, 20);
+  assert.equal(a.chat.task.plan[0].step, "one");
+  a.chat.draft = "two";
+  id = "two";
+  await a.send();
+  tokens(a, "one", snapshot(8900));
+  assert.equal(a.chat.task.usage, undefined);
+  assert.deepEqual(a.chat.task.plan, [{ step: "two", status: "inProgress" }]);
+  tokens(a, "two", snapshot(130));
+  notify(a, "turn/completed", {
+    turn: { id, status: "interrupted", durationMs: 2000 },
+  });
+  assert.equal(a.chat.task.speed, 15);
+  assert.equal(a.chat.task.outcome, "interrupted");
+  const old = a.chat;
+  a.fresh("D:/second");
+  tokens(a, "two", snapshot(140));
+  assert.equal(old.task.speed, 20);
+  assert.equal(a.chat.task, undefined);
+});
+
+test("usage and plan arriving before turn/start only bind to the acknowledged id", async () => {
+  for (const id of ["expected", "other"]) {
+    const a = account(id);
+    prepare(a);
+    replyOn(a, () => {
+      tokens(a, id, snapshot());
+      notify(a, "turn/plan/updated", {
+        turnId: id,
+        plan: [{ step: "read", status: "pending" }],
+      });
+      assert.equal(a.chat.task, undefined);
+      return { turn: { id: "expected" } };
+    });
+    await a.send();
+    assert.equal(a.chat.task.context, id === "expected" ? 36 : undefined);
+    assert.equal(a.chat.task.plan.length, id === "expected" ? 1 : 0);
+    assert.equal(a.chat.task.speed, undefined);
+  }
+});
+
+test("forked and externally changed history never inherits the original output baseline", async () => {
+  const a = account();
+  prepare(a, "branch");
+  const old = new TurnMonitor("old", 0, 0);
+  old.snapshot(snapshot(100), 1000);
+  old.finish("completed", 1000);
+  a.chat.task = old;
+  a.chat.forkNext = true;
+  replyOn(a, (p) => {
+    if (p.method === "thread/fork") return setupThread("copy");
+    if (p.method === "turn/start") return { turn: { id: "new" } };
+    if (p.method === "thread/read")
+      return {
+        thread: {
+          id: "copy",
+          cwd: "D:/src",
+          turns: [
+            {
+              id: "external",
+              status: "completed",
+              durationMs: 3010,
+              items: [],
+            },
+          ],
+        },
+      };
+    return { data: [] };
+  });
+  await a.send();
+  assert.equal(a.cache.get("thread").task, old);
+  assert.notEqual(a.chat.task, old);
+  tokens(a, "new", snapshot(300), "copy");
+  notify(a, "turn/completed", {
+    threadId: "copy",
+    turn: { id: "new", status: "completed", durationMs: 2000 },
+  });
+  assert.equal(a.chat.task.speed, undefined);
+  assert.equal(a.chat.task.usage.total.outputTokens, 300);
+  await a.open({ id: "copy" });
+  assert.equal(a.chat.task.id, "external");
+  assert.equal(a.chat.task.duration, 3010);
+  assert.equal(a.chat.task.usage, undefined);
+});
+
 test("zero remaining in either window prevents thread and turn creation only for that account", async () => {
   const a = account(),
     b = account("B");
