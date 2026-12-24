@@ -163,7 +163,10 @@ export class Usage {
       const resets = windows
         .filter((w) => w.remaining === 0 && w.resetsAt)
         .map((w) => w.resetsAt!);
-      if (resets.length) this.resetAt = Math.max(...resets);
+      // Partial events can omit another exhausted window. Only a fresh
+      // snapshot may move its deadline earlier or remove it.
+      if (fromRead) this.resetAt = undefined;
+      if (resets.length) this.resetAt = Math.max(this.resetAt ?? 0, ...resets);
       if (left === 0 || fromRead) this.details = windows;
     } else {
       this.resetAt = undefined;

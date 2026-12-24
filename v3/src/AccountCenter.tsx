@@ -6,6 +6,7 @@ import {
   type Profile,
   quotaLevel,
   alternative,
+  available,
   changed,
 } from "./client";
 
@@ -88,7 +89,7 @@ export function QuotaNotice({
 }) {
   const level = quotaLevel(a, limits.warning, limits.critical);
   const other = a.quotaBlocked ? alternative(a) : undefined;
-  if (!level && !a.recovered) return null;
+  if (!a.ready || (!level && !a.recovered)) return null;
   return (
     <div className={"quotaNotice " + level} role="status">
       {a.quotaBlocked ? (
@@ -109,14 +110,14 @@ export function QuotaNotice({
       ) : (
         <>
           <span>
-            {a.recovered
+            {!level && a.recovered
               ? "额度已恢复"
               : level === "critical"
                 ? "额度即将耗尽"
                 : "额度偏低"}{" "}
             · 剩余 {a.quota}%
           </span>
-          {a.recovered && (
+          {!level && a.recovered && (
             <button
               title="关闭恢复提醒"
               onClick={() => {
@@ -177,13 +178,13 @@ function NativeRow({
               切换窗口
             </button>
             <button
-              disabled={locked || v.busy}
+              disabled={locked || v.busy || !!v.approval.length}
               onClick={() => control("restart")}
             >
               重启
             </button>
             <button
-              disabled={locked || v.busy}
+              disabled={locked || v.busy || !!v.approval.length}
               onClick={() => control("close")}
             >
               关闭
@@ -224,6 +225,8 @@ export function AccountCenter({
 }) {
   const [query, search] = useState(""),
     [group, filter] = useState(""),
+    [state, setState] = useState("全部"),
+    [sort, setSort] = useState("默认顺序"),
     [settings, toggle] = useState(false);
   const [warning, warn] = useState(String(limits.warning)),
     [critical, urgent] = useState(String(limits.critical));
@@ -231,24 +234,41 @@ export function AccountCenter({
   const [revision, recheck] = useState(0);
   useEffect(() => {
     let live = true;
-    const check = () =>
-      invoke<string[]>("native_status")
+    let pending = false;
+    const check = () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      return invoke<string[]>("native_status")
         .then((keys) => {
           if (live) setRunning(keys);
         })
         .catch(() => {
           if (live) setRunning(undefined);
+        })
+        .finally(() => {
+          pending = false;
         });
+    };
     void check();
+    document.addEventListener("visibilitychange", check);
     const timer = setInterval(check, 3000);
     return () => {
       live = false;
+      document.removeEventListener("visibilitychange", check);
       clearInterval(timer);
     };
   }, [revision]);
   const groups = [...new Set(all.map((v) => v.profile.group).filter(Boolean))];
+  const states: Record<string, (v: Account) => boolean> = {
+    全部: () => true,
+    可用: available,
+    任务中: (v) => !!v.turn,
+    额度提醒: (v) => !!quotaLevel(v, limits.warning, limits.critical),
+    离线: (v) => !v.ready && !v.busy,
+  };
   const shown = all.filter(
     (v) =>
+      states[state](v) &&
       (!group || group === v.profile.group) &&
       [v.profile.name, v.profile.group, v.profile.tags, v.profile.note, v.email]
         .join(" ")
@@ -256,6 +276,16 @@ export function AccountCenter({
         .includes(query.trim().toLowerCase()),
   );
   const online = all.filter((v) => v.ready);
+  if (sort !== "默认顺序")
+    shown.sort((a, b) => {
+      const score = (v: Account) =>
+        v.ready && !v.quotaError && v.quota !== undefined
+          ? sort === "剩余额度从高到低"
+            ? -v.quota
+            : v.quota
+          : Infinity;
+      return score(a) - score(b);
+    });
   const valid =
     Number.isInteger(+warning) &&
     Number.isInteger(+critical) &&
@@ -334,18 +364,31 @@ export function AccountCenter({
         </div>
       )}
       <div className="centerSummary">
-        在线 {online.length}/{all.length}　任务{" "}
-        {all.filter((v) => v.turn).length}　额度提醒{" "}
-        {
-          all.filter((v) => quotaLevel(v, limits.warning, limits.critical))
-            .length
-        }
+        在线 {online.length}/{all.length}
+        {Object.entries(states).map(([name, match]) => (
+          <button
+            key={name}
+            aria-pressed={state === name}
+            onClick={() => setState(name)}
+          >
+            {name} {all.filter(match).length}
+          </button>
+        ))}
+        <select
+          aria-label="账号排序"
+          value={sort}
+          onChange={(e) => setSort(e.target.value)}
+        >
+          <option>默认顺序</option>
+          <option>剩余额度从高到低</option>
+          <option>剩余额度从低到高</option>
+        </select>
         <button
           disabled={!online.some((v) => !v.quotaChecking)}
           onClick={() => online.forEach((v) => void v.refreshQuota())}
         >
           <RefreshCw />
-          刷新全部额度
+          刷新全部
         </button>
       </div>
       {shown.map((v) => {
@@ -353,6 +396,14 @@ export function AccountCenter({
         return (
           <section className={"accountBlock " + level} key={v.key}>
             {card(v, all.indexOf(v))}
+            {v.ready && !!v.lastQuotaSuccess && (
+              <small className="quotaTime">
+                {v.quotaError ? "上次成功查询" : "额度查询于"}{" "}
+                {new Date(v.lastQuotaSuccess).toLocaleString("zh-CN", {
+                  hour12: false,
+                })}
+              </small>
+            )}
             {(v.profile.group || v.profile.tags || v.profile.note) && (
               <div className="meta">
                 {v.profile.group && <b>{v.profile.group}</b>}
@@ -383,7 +434,20 @@ export function AccountCenter({
           </section>
         );
       })}
-      {!shown.length && <p>没有匹配的账号，请调整分组或搜索内容。</p>}
+      {!shown.length && (
+        <p>
+          没有匹配的账号。
+          <button
+            onClick={() => {
+              filter("");
+              search("");
+              setState("全部");
+            }}
+          >
+            清除筛选
+          </button>
+        </p>
+      )}
       <small className="centerHelp">
         仅管理本次由 Hub
         启动且可确认归属的进程。未托管时，原生客户端仍可能在运行。请先连接对应账号再操作。切换账号不会迁移或重发任务。

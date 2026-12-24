@@ -47,6 +47,8 @@
   color: var(--warm);
 }
 .centerSummary {
+  flex-wrap: wrap;
+  gap: 4px;
   color: var(--muted);
   padding: 8px 0;
 }
@@ -58,7 +60,7 @@
   color: var(--accent);
   font-weight: 600;
 }
-.centerSummary button,
+.centerSummary button:last-child,
 .limitSettings button,
 .nativeRow span + button,
 .quotaNotice button {
@@ -68,6 +70,29 @@
   color: var(--muted);
   margin-top: 10px;
   gap: 5px;
+}
+.centerSummary button[aria-pressed] {
+  font-size: 12px;
+  padding: 5px;
+  color: var(--muted);
+}
+.centerSummary button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--soft);
+}
+.centerSummary select {
+  font-size: 12px;
+  background: var(--side);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px;
+  max-width: 115px;
+}
+.quotaTime {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin: 4px 0;
 }
 .nativeRow button {
   background: var(--soft);

@@ -92,6 +92,70 @@ test("idle recovery is confirmed once and periodic checks skip active tasks", as
   assert.ok(a.recovered);
 });
 
+test("partial exhaustion notices cannot shorten another window's deadline", () => {
+  const a = account();
+  for (const resetsAt of [300, 100]) {
+    notify(a, "account/rateLimits/updated", {
+      rateLimits: { primary: { usedPercent: 100, resetsAt } },
+    });
+  }
+  assert.equal(a.usage.resetAt, 300);
+  a.usage.update({ primary: { usedPercent: 100, resetsAt: 120 } }, false, true);
+  assert.equal(a.usage.resetAt, 120);
+  assert.ok(a.quotaBlocked);
+});
+
+test("fresh warnings and disconnect retire recovery reminders", async () => {
+  const a = account();
+  a.usage.exhaust();
+  replyOn(a, () => ({
+    rateLimits: { primary: { usedPercent: 10 } },
+    ordinaryUsageAllowed: true,
+  }));
+  await a.refreshQuota();
+  assert.ok(a.recovered && a.lastQuotaSuccess);
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 99 } },
+  });
+  assert.equal(a.recovered, false);
+  assert.equal(a.quota, 1);
+  a.recovered = true;
+  await a.close();
+  assert.equal(a.recovered, false);
+  assert.equal(a.lastQuotaSuccess, 0);
+});
+
+test("idle retry after read failure preserves the last success and skips running tasks", async () => {
+  const a = account();
+  let calls = 0;
+  write = (p) => {
+    calls++;
+    a.receive({ id: p.id, error: { message: "timeout" } });
+  };
+  a.lastQuotaSuccess = 123;
+  await a.refreshQuota();
+  assert.ok(a.quotaError);
+  assert.equal(a.lastQuotaSuccess, 123);
+  await a.pollQuota(Date.now() + 30000);
+  a.busy = true;
+  await a.pollQuota(Date.now() + 61000);
+  assert.equal(calls, 1);
+  a.busy = false;
+  await a.pollQuota(Date.now() + 61000);
+  assert.equal(calls, 2);
+});
+
+test("accounts awaiting approval are not suggested for new work", async () => {
+  const { available, alternative } = await import("../src/client.ts");
+  const a = account(),
+    b = account("b");
+  b.usage.update({ primary: { usedPercent: 10 } }, true, true);
+  assert.ok(available(b));
+  b.approval.push({ id: 1 });
+  assert.equal(available(b), false);
+  assert.equal(alternative(a), undefined);
+});
+
 test("instance control never closes a busy account or restarts after a stale close", async () => {
   const a = account();
   const calls = [];

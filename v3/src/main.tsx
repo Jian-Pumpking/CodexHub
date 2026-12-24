@@ -675,7 +675,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 13</span>
+        <span className="alpha">Alpha 14</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -803,7 +803,8 @@ function App() {
                     {!v.ready
                       ? v.email || (v.needsLogin ? "点击登录" : "点击连接")
                       : v.quota !== undefined
-                        ? (v.recovered && !v.quotaBlocked
+                        ? (v.recovered &&
+                          !quotaLevel(v, limits.warning, limits.critical)
                             ? "额度已恢复 "
                             : quotaLevel(v, limits.warning, limits.critical)
                               ? "额度提醒 "

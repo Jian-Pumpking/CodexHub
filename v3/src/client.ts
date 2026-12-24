@@ -28,17 +28,19 @@ export function quotaLevel(a: Account, warning = 30, critical = 10) {
   if (a.quota === undefined) return "";
   return a.quota <= critical ? "critical" : a.quota <= warning ? "warning" : "";
 }
+export function available(a: Account) {
+  return (
+    a.ready &&
+    !a.busy &&
+    !a.approval.length &&
+    !a.sendBlocked &&
+    !a.quotaError &&
+    (a.quota ?? 0) > 0
+  );
+}
 export function alternative(a: Account) {
   return [...accounts.values()]
-    .filter(
-      (b) =>
-        b !== a &&
-        b.ready &&
-        !b.busy &&
-        !b.sendBlocked &&
-        !b.quotaError &&
-        (b.quota ?? 0) > 0,
-    )
+    .filter((b) => b !== a && available(b))
     .sort((x, y) => y.quota! - x.quota!)[0];
 }
 type Packet = Record<string, any>;
@@ -593,6 +595,10 @@ export class Account {
     this.error = reason;
     this.quotaChecking = false;
     this.quotaError = "";
+    this.recovered = false;
+    this.checkedReset = undefined;
+    this.lastQuotaSuccess = 0;
+    this.nativeIssue = "";
     this.submitted = this.turnError = undefined;
     this.earlyPlan = this.earlyUsage = undefined;
     for (const m of this.chat.messages) m.streaming = false;
@@ -716,10 +722,12 @@ export class Account {
     await this.refreshQuota();
   }
   private lastQuotaRead = 0;
+  lastQuotaSuccess = 0;
   async pollQuota(now = Date.now()) {
     if (!this.ready || this.quotaChecking || this.busy || this.restarting)
       return;
-    if (now - this.lastQuotaRead >= 300000) await this.refreshQuota();
+    if (now - this.lastQuotaRead >= (this.quotaError ? 60000 : 300000))
+      await this.refreshQuota();
   }
   recovered = false;
   async refreshQuota() {
@@ -740,11 +748,13 @@ export class Account {
         r.ordinaryUsageAllowed,
         this.usage.revision === revision,
       );
-      if (wasBlocked && !this.quotaBlocked && (this.quota ?? 0) > 0)
-        this.recovered = true;
-      if (this.quotaBlocked) this.recovered = false;
+      this.lastQuotaSuccess = Date.now();
+      if (!this.quotaBlocked) this.checkedReset = undefined;
+      this.recovered =
+        wasBlocked && !this.quotaBlocked && (this.quota ?? 0) > 0;
     } catch (error) {
       if (this.epoch === epoch) {
+        this.recovered = false;
         if (explain(error).quota) this.usage.exhaust();
         else this.quotaError = "额度读取失败，请刷新额度。";
       }
@@ -1333,6 +1343,13 @@ export class Account {
       )
         return;
       this.usage.update(p.rateLimits);
+      if (
+        this.quotaBlocked ||
+        p.rateLimits?.primary ||
+        p.rateLimits?.secondary ||
+        p.rateLimits?.individualLimit
+      )
+        this.recovered = false;
       changed();
       return;
     }
