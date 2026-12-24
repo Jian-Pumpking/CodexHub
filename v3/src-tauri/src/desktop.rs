@@ -1,10 +1,135 @@
 use crate::{auth, same, Pool};
+use std::{collections::HashMap, process::Child, sync::Mutex, time::Duration};
 use std::{
     env,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use tauri::State;
+
+struct Instance {
+    child: Child,
+    home: PathBuf,
+}
+
+#[derive(Default)]
+pub struct Instances(Mutex<HashMap<String, Instance>>);
+
+impl Instance {
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+#[tauri::command]
+pub fn native_status(instances: State<Instances>) -> Vec<String> {
+    let mut entries = instances.0.lock().unwrap();
+    entries.retain(|_, instance| instance.running());
+    entries.keys().cloned().collect()
+}
+
+#[cfg(windows)]
+fn window_action(child: &mut Child, close: bool) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    struct Target {
+        pid: u32,
+        window: HWND,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
+        // EnumWindows is synchronous. data points to the local Target below.
+        let target = unsafe { &mut *(data as *mut Target) };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == target.pid
+                && IsWindowVisible(hwnd) != 0
+                && GetWindow(hwnd, GW_OWNER).is_null()
+            {
+                target.window = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut target = Target {
+        pid: child.id(),
+        window: std::ptr::null_mut(),
+    };
+    // Only act on a visible window of our still-live process. A launcher
+    // handing off to a different process is never authority to close it.
+    unsafe {
+        EnumWindows(Some(visit), &mut target as *mut Target as LPARAM);
+        let hwnd = target.window;
+        let mut pid = 0;
+        if hwnd.is_null()
+            || !matches!(child.try_wait(), Ok(None))
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != target.pid
+        {
+            return false;
+        }
+        if close {
+            return PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn window_action(_: &mut Child, _: bool) -> bool {
+    false
+}
+
+#[tauri::command]
+pub async fn control_native(
+    pool: State<'_, Pool>,
+    instances: State<'_, Instances>,
+    key: String,
+    epoch: String,
+    close: bool,
+) -> Result<(), String> {
+    let home = active_home(&pool, &key, &epoch)?;
+    let pid = {
+        let mut entries = instances.0.lock().unwrap();
+        let item = entries
+            .get_mut(&key)
+            .filter(|e| same(&e.home, &home))
+            .ok_or("未找到当前账号的托管进程。")?;
+        if !item.running() || !window_action(&mut item.child, close) {
+            return Err("无法确认或操作目标窗口，请在原生客户端中手动操作。".into());
+        }
+        item.child.id()
+    };
+    if !close {
+        return Ok(());
+    }
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut entries = instances.0.lock().unwrap();
+        let Some(item) = entries.get_mut(&key) else {
+            return Ok(());
+        };
+        if item.child.id() != pid {
+            return Err("窗口已变更，操作已取消。".into());
+        }
+        if item
+            .child
+            .try_wait()
+            .map_err(|_| "无法确认原生进程是否退出，已取消重启。")?
+            .is_some()
+        {
+            entries.remove(&key);
+            return Ok(());
+        }
+    }
+    Err("已请求关闭，但进程仍在运行。请检查原生窗口或托盘，未强制终止或重启。".into())
+}
 
 fn uuid(value: &str) -> bool {
     value.len() == 36
@@ -79,22 +204,26 @@ fn desktop_command(
     Ok(cmd)
 }
 
+fn active_home(pool: &Pool, key: &str, epoch: &str) -> Result<PathBuf, String> {
+    pool.0
+        .lock()
+        .unwrap()
+        .active
+        .get(key)
+        .filter(|entry| entry.epoch == epoch && !entry.tx.is_closed())
+        .map(|entry| entry.home.clone())
+        .ok_or_else(|| "请先连接当前账号。".to_string())
+}
+
 #[tauri::command]
 pub fn open_native(
     pool: State<Pool>,
+    instances: State<Instances>,
     key: String,
     epoch: String,
     thread_id: Option<String>,
 ) -> Result<(), String> {
-    let home = pool
-        .0
-        .lock()
-        .unwrap()
-        .active
-        .get(&key)
-        .filter(|entry| entry.epoch == epoch && !entry.tx.is_closed())
-        .map(|entry| entry.home.clone())
-        .ok_or("请先连接当前账号。")?;
+    let home = active_home(&pool, &key, &epoch)?;
     let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("无法识别 Windows 应用目录。")?);
     if !home.is_dir() || !local.is_absolute() {
         return Err("当前账号目录不可用。".into());
@@ -110,9 +239,21 @@ pub fn open_native(
     if let Some(dir) = web {
         std::fs::create_dir_all(dir).map_err(|_| "无法创建原生窗口的独立数据目录。")?;
     }
-    cmd.spawn().map_err(|_| {
+    let mut entries = instances.0.lock().unwrap();
+    let existing = entries.get_mut(&key).is_some_and(|item| item.running());
+    if existing && thread_id.is_none() {
+        let item = entries.get_mut(&key).unwrap();
+        if same(&item.home, &home) && window_action(&mut item.child, false) {
+            return Ok(());
+        }
+        return Err("原生进程已启动，请在任务栏切换到对应窗口。".into());
+    }
+    let child = cmd.spawn().map_err(|_| {
         "无法打开原生窗口，请检查官方桌面版安装及 Windows 应用执行别名 chatgpt-desktop.exe。"
     })?;
+    if !existing {
+        entries.insert(key, Instance { child, home });
+    }
     Ok(())
 }
 
@@ -120,6 +261,21 @@ pub fn open_native(
 mod tests {
     use super::*;
     const ID: &str = "018efac1-c7ce-7b19-8c26-b39516180001";
+    #[test]
+    fn exited_child_cannot_control_any_window() {
+        let child = Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut instance = Instance {
+            child,
+            home: env::temp_dir(),
+        };
+        instance.child.wait().unwrap();
+        assert!(!instance.running());
+        assert!(!window_action(&mut instance.child, true));
+    }
     #[test]
     fn isolated_profiles_and_classic_aliases() {
         let a = env::current_dir().unwrap();

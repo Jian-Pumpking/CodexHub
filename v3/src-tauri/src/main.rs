@@ -488,6 +488,7 @@ fn trace_export_preserves_utf8_and_never_replaces_existing_files() {
 fn main() {
     tauri::Builder::default()
         .manage(Pool::default())
+        .manage(desktop::Instances::default())
         .invoke_handler(tauri::generate_handler![
             connect,
             disconnect,
@@ -496,6 +497,8 @@ fn main() {
             memory_mode,
             export_trace,
             desktop::open_native,
+            desktop::native_status,
+            desktop::control_native,
             auth::sign_in,
             auth::cancel_sign_in,
             auth::check_import,

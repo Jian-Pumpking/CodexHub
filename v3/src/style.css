@@ -146,7 +146,7 @@ aside,
 .workspace,
 .welcome,
 .cards,
-.empty {
+.tree .empty {
   display: flex;
   flex-direction: column;
 }
@@ -280,14 +280,14 @@ progress {
   background: var(--soft);
   color: var(--accent);
 }
-.empty {
+.tree .empty {
   align-items: center;
   gap: 12px;
   color: var(--muted);
   font-size: 13px;
   padding-top: 48px;
 }
-.empty svg {
+.tree .empty svg {
   width: 25px;
   height: 25px;
   opacity: 0.6;

@@ -1,0 +1,203 @@
+.accountOverview {
+  width: min(708px, 94vw);
+}
+.centerTools,
+.nativeRow,
+.limitSettings,
+.centerSummary,
+.quotaNotice,
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.centerTools .search {
+  flex: 1;
+  min-width: 140px;
+  background: var(--side);
+  color: var(--ink);
+}
+.centerTools select,
+.limitSettings input {
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--side);
+  border: 1px solid var(--line);
+  max-width: 120px;
+}
+.centerTools button[aria-expanded="true"] {
+  background: var(--soft);
+  color: var(--accent);
+}
+.limitSettings {
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px;
+  background: var(--side);
+  border-radius: 10px;
+}
+.limitSettings input {
+  width: 65px;
+  background: var(--bg);
+  padding: 5px;
+}
+.limitSettings small {
+  width: 100%;
+  color: var(--warm);
+}
+.centerSummary {
+  color: var(--muted);
+  padding: 8px 0;
+}
+.centerSummary button,
+.limitSettings button,
+.nativeRow button,
+.quotaNotice button {
+  padding: 5px 8px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.centerSummary button,
+.limitSettings button,
+.nativeRow span + button,
+.quotaNotice button {
+  margin-left: auto;
+}
+.nativeRow {
+  color: var(--muted);
+  margin-top: 10px;
+  gap: 5px;
+}
+.nativeRow button {
+  background: var(--soft);
+  font-size: 12px;
+}
+.nativeRow button:hover {
+  background: var(--hover);
+}
+.nativeRow button:disabled {
+  background: var(--side);
+}
+.center .card span {
+  flex: 1;
+}
+.center .card button {
+  font-size: 12px;
+}
+.meta {
+  flex-wrap: wrap;
+  color: var(--muted);
+  margin: 9px 0;
+  font-size: 12px;
+  gap: 6px;
+}
+.meta b,
+.meta span {
+  background: var(--side);
+  border-radius: 6px;
+  padding: 2px 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.meta b {
+  background: var(--soft);
+  color: var(--accent);
+}
+.meta div,
+.centerHelp,
+.issue {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.centerHelp {
+  padding: 4px 6px;
+}
+.issue {
+  color: var(--warm);
+}
+.profileFields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+.profileFields div:last-child {
+  grid-column: 1/-1;
+}
+.profileFields div {
+  min-width: 0;
+}
+.profileFields input {
+  padding: 8px 11px;
+  font-size: 13px;
+}
+.profileFields label {
+  margin-bottom: 4px;
+}
+.profileQuota.warning,
+.quotaNotice.warning {
+  color: var(--warm);
+}
+.profileQuota.critical,
+.quotaNotice.critical {
+  color: #ad4804;
+}
+.profileQuota.empty,
+.quotaNotice.empty {
+  color: #b3353d;
+}
+.dark .profileQuota.critical,
+.dark .quotaNotice.critical {
+  color: #ffaf72;
+}
+.dark .profileQuota.empty,
+.dark .quotaNotice.empty {
+  color: #ff999e;
+}
+.quotaNotice {
+  padding: 6px 10px;
+  color: var(--jade);
+  background: color-mix(in srgb, currentColor 8%, var(--bg));
+  border-radius: 9px;
+  margin: 6px 0;
+}
+.quotaNotice button {
+  padding: 2px 6px;
+  max-width: 65%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.quotaNotice.empty {
+  flex-wrap: wrap;
+}
+.quotaNotice.empty button + button {
+  margin-left: 0;
+  flex-shrink: 0;
+}
+.quotaNotice.empty button:first-of-type {
+  max-width: 43%;
+}
+.accountBlock .quotaNotice span {
+  margin-left: auto;
+}
+.accountBlock.warning,
+.accountBlock.critical,
+.accountBlock.empty {
+  border-color: var(--warm);
+}
+.center input:focus-visible,
+.center select:focus-visible {
+  outline: 2px solid var(--accent);
+}
+@media (max-width: 1000px) {
+  .brandBar {
+    gap: 5px;
+    padding-inline: 10px;
+  }
+  .brandBar button {
+    gap: 5px;
+    padding-inline: 7px;
+  }
+}

@@ -63,7 +63,15 @@ import {
   type Entry,
   type Profile,
   type Message,
+  profileInfo,
+  quotaLevel,
 } from "./client";
+import {
+  AccountCenter,
+  ProfileFields,
+  QuotaNotice,
+  loadLimits,
+} from "./AccountCenter";
 import {
   Elapsed,
   Metrics,
@@ -72,6 +80,7 @@ import {
   status,
 } from "./MonitorPanel";
 import "./style.css";
+import "./center.css";
 
 const profiles: Profile[] = JSON.parse(localStorage.hubProfiles || "null") || [
   { key: "a", name: "主账号", home: "~/.codex" },
@@ -209,7 +218,10 @@ function QuotaDetails({ account: v }: { account: Account }) {
 function watchQuotaResets() {
   const check = () => {
     const now = Date.now();
-    for (const account of accounts.values()) void account.checkQuotaReset(now);
+    for (const account of accounts.values()) {
+      void account.checkQuotaReset(now);
+      void account.pollQuota(now);
+    }
   };
   const timer = window.setInterval(check, 15000);
   window.addEventListener("focus", check);
@@ -413,6 +425,7 @@ function TraceDialog({ account }: { account: Account }) {
 }
 
 function App() {
+  const [limits, setLimits] = useState(loadLimits);
   const [, update] = useState(0),
     [key, select] = useState(profiles[0].key);
   const a = accounts.get(key)!,
@@ -594,6 +607,7 @@ function App() {
       }
       setPhase("browser");
       const account = await login.run(edit.name, editing);
+      if (!editing) Object.assign(account.profile, profileInfo(edit));
       save();
       select(account.key);
       dialog("");
@@ -616,7 +630,7 @@ function App() {
   async function apply() {
     if (pending || !edit.name.trim()) return;
     if (editing) {
-      editing.profile.name = edit.name.trim();
+      Object.assign(editing.profile, profileInfo(edit));
       save();
       dialog("");
       return;
@@ -626,6 +640,7 @@ function App() {
     setProblem("");
     try {
       const account = await importProfile(edit.name, edit.home);
+      Object.assign(account.profile, profileInfo(edit));
       save();
       void enter(account);
     } catch (e) {
@@ -636,7 +651,8 @@ function App() {
   }
   function remove() {
     const v = accounts.get(edit.key)!;
-    if (v.busy || accounts.size === 1) return;
+    if (v.busy || v.nativeAction || v.nativeOpening || accounts.size === 1)
+      return;
     if (!confirm("移除账号并清除该标签草稿？本地 Codex 文件将保留。")) return;
     void v.close();
     v.trace.clear();
@@ -659,7 +675,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 12</span>
+        <span className="alpha">Alpha 13</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -778,11 +794,22 @@ function App() {
                     <strong>{v.profile.name}</strong>
                     {a === v && <Check />}
                   </span>
-                  <small>
+                  <small
+                    className={
+                      "profileQuota " +
+                      quotaLevel(v, limits.warning, limits.critical)
+                    }
+                  >
                     {!v.ready
                       ? v.email || (v.needsLogin ? "点击登录" : "点击连接")
                       : v.quota !== undefined
-                        ? "额度剩余 " + v.quota + "%"
+                        ? (v.recovered && !v.quotaBlocked
+                            ? "额度已恢复 "
+                            : quotaLevel(v, limits.warning, limits.critical)
+                              ? "额度提醒 "
+                              : "额度剩余 ") +
+                          v.quota +
+                          "%"
                         : v.quotaChecking
                           ? "查询额度…"
                           : v.plan || "暂无额度"}
@@ -989,7 +1016,12 @@ function App() {
           )}
           <button
             className="nativeButton"
-            disabled={!a.ready || a.nativeOpening || (a.busy && !a.turn)}
+            disabled={
+              !a.ready ||
+              a.nativeOpening ||
+              a.nativeAction ||
+              (a.busy && !a.turn)
+            }
             title={
               !a.ready
                 ? "请先连接账号"
@@ -1204,25 +1236,18 @@ function App() {
                 <ArrowDown />
               </button>
             )}
-            {(a.quotaBlocked || a.quotaError) && (
+            <QuotaNotice account={a} limits={limits} enter={enter} />
+            {a.quotaError && (
               <div className="quotaAlert" role="status">
-                <span>
-                  {a.quotaBlocked
-                    ? "当前账号额度已用完，可切换账号继续。"
-                    : a.quotaError}
-                  {a.quotaBlocked &&
-                  a.usage.resetAt &&
-                  a.usage.resetAt * 1000 > Date.now()
-                    ? " 预计恢复时间 " + resetTime(a.usage.resetAt)
-                    : ""}
-                  {a.quotaBlocked && a.quotaError ? " " + a.quotaError : ""}
-                </span>
-                <button
-                  disabled={a.quotaChecking}
-                  onClick={() => a.refreshQuota()}
-                >
-                  {a.quotaChecking ? "查询中" : "刷新额度"}
-                </button>
+                <span>{a.quotaError}</span>
+                {!a.quotaBlocked && (
+                  <button
+                    disabled={a.quotaChecking}
+                    onClick={() => a.refreshQuota()}
+                  >
+                    {a.quotaChecking ? "查询中" : "刷新额度"}
+                  </button>
+                )}
               </div>
             )}
             {approval && (
@@ -1501,48 +1526,51 @@ function App() {
               <pre>{c.diff}</pre>
             ) : modal === "账号管理" ? (
               <>
-                {all.map((v, i) => (
-                  <section
-                    className={"accountBlock" + (v === a ? " current" : "")}
-                    key={v.key}
-                  >
-                    <div className="card">
-                      <b style={{ background: colors[i % colors.length] }}>
-                        {letter(v)}
-                      </b>
-                      <span title={v.email || v.profile.home}>
-                        <strong>
-                          {v.profile.name} · {status(v)}
-                        </strong>
-                        <small>{v.email || v.profile.home}</small>
-                      </span>
-                      <button title="编辑" onClick={() => manage(v)}>
-                        <Pencil />
-                      </button>
-                      <button
-                        disabled={v.busy}
-                        title={v.ready ? "断开" : "连接"}
-                        onClick={() =>
-                          v.ready ? void v.close() : void enter(v)
-                        }
-                      >
-                        {v.ready ? <LogOut /> : <Plug />}
-                      </button>
-                      <button
-                        onClick={() => {
-                          void enter(v);
-                        }}
-                      >
-                        {v === a && v.ready ? "返回" : "切换"}
-                      </button>
-                    </div>
-                    {v.ready && <QuotaDetails account={v} />}
-                  </section>
-                ))}
-                <button onClick={() => manage()}>
-                  <Plus />
-                  添加账号
-                </button>
+                <AccountCenter
+                  all={all}
+                  limits={limits}
+                  setLimits={setLimits}
+                  add={() => manage()}
+                  card={(v, i) => (
+                    <>
+                      <div className="card">
+                        <b style={{ background: colors[i % colors.length] }}>
+                          {letter(v)}
+                        </b>
+                        <span title={v.email || v.profile.home}>
+                          <strong>
+                            {v.profile.name} · {status(v)}
+                          </strong>
+                          <small>{v.email || v.profile.home}</small>
+                        </span>
+                        <button
+                          title="编辑"
+                          disabled={v.nativeOpening || v.nativeAction}
+                          onClick={() => manage(v)}
+                        >
+                          <Pencil />
+                        </button>
+                        <button
+                          disabled={v.busy || v.nativeOpening || v.nativeAction}
+                          title={v.ready ? "断开" : "连接"}
+                          onClick={() =>
+                            v.ready ? void v.close() : void enter(v)
+                          }
+                        >
+                          {v.ready ? <LogOut /> : <Plug />}
+                        </button>
+                        <button
+                          onClick={() => {
+                            void enter(v);
+                          }}
+                        >
+                          {v === a && v.ready ? "返回" : "切换"}
+                        </button>
+                      </div>
+                      {v.ready && <QuotaDetails account={v} />}
+                    </>
+                  )}
+                />
               </>
             ) : phase === "browser" || phase === "cancel" ? (
               <div className="loginWait" role="status">
@@ -1649,6 +1677,7 @@ function App() {
                   value={edit.name}
                   onChange={(e) => form({ ...edit, name: e.target.value })}
                 />
+                <ProfileFields edit={edit} form={form} disabled={pending} />
                 {problem && (
                   <div role="alert" className="error">
                     {problem}

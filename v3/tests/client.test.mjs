@@ -33,6 +33,101 @@ beforeEach(() => {
   };
 });
 
+test("profile metadata trims notes and deduplicates labels without modifying login details", async () => {
+  const { profileInfo } = await import("../src/client.ts");
+  assert.deepEqual(
+    profileInfo({
+      name: " Primary ",
+      tags: "工作，代码 工作、技术",
+      note: " 演示 ",
+      group: " 团队 ",
+      key: "a",
+      home: "secret",
+    }),
+    { name: "Primary", tags: "工作 代码 技术", note: "演示", group: "团队" },
+  );
+});
+
+test("quota warnings respect thresholds and recommend only ready idle accounts", async () => {
+  const { quotaLevel, alternative } = await import("../src/client.ts");
+  const a = account(),
+    b = account("b"),
+    c = account("c");
+  assert.equal(quotaLevel(a), "");
+  for (const [used, expected] of [
+    [69, ""],
+    [70, "warning"],
+    [90, "critical"],
+    [100, "empty"],
+  ]) {
+    a.usage.update({ primary: { usedPercent: used } }, true, true);
+    assert.equal(quotaLevel(a), expected);
+  }
+  b.usage.update({ primary: { usedPercent: 20 } }, true, true);
+  c.usage.update({ primary: { usedPercent: 45 } }, true, true);
+  assert.equal(quotaLevel(c, 60, 20), "warning");
+  assert.equal(alternative(a), b);
+  b.busy = true;
+  assert.equal(alternative(a), c);
+  c.quotaError = "unknown";
+  assert.equal(alternative(a), undefined);
+  assert.ok(a.quotaBlocked);
+});
+
+test("idle recovery is confirmed once and periodic checks skip active tasks", async () => {
+  const a = account();
+  a.usage.exhaust();
+  const calls = replyOn(a, () => ({
+    rateLimits: { primary: { usedPercent: 15 } },
+    ordinaryUsageAllowed: true,
+  }));
+  a.busy = true;
+  await a.pollQuota();
+  assert.equal(calls.length, 0);
+  a.busy = false;
+  await a.pollQuota();
+  await a.pollQuota();
+  assert.equal(calls.length, 1);
+  assert.equal(a.quota, 85);
+  assert.ok(a.recovered);
+});
+
+test("instance control never closes a busy account or restarts after a stale close", async () => {
+  const a = account();
+  const calls = [];
+  native = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "control_native" && args.close) a.epoch = "different";
+  };
+  a.busy = true;
+  await a.controlNative("close");
+  await a.controlNative("restart");
+  assert.equal(calls.length, 0);
+  a.busy = false;
+  await a.controlNative("restart");
+  assert.deepEqual(calls, [
+    ["control_native", { key: a.key, epoch: "epoch-A", close: true }],
+  ]);
+  assert.ok(!a.nativeAction);
+});
+
+test("instance start and confirmed restart never pass the selected thread", async () => {
+  const a = account();
+  prepare(a);
+  const calls = [];
+  native = (cmd, args) => calls.push([cmd, args]);
+  await a.openNative(true);
+  await a.controlNative("restart");
+  assert.deepEqual(
+    calls.map(([cmd]) => cmd),
+    ["open_native", "control_native", "open_native"],
+  );
+  assert.equal(calls[0][1].threadId, null);
+  assert.equal(calls[2][1].threadId, null);
+  assert.equal(a.chat.id, "thread");
+  assert.ok(a.chat.attached);
+});
+
 test("Ctrl+N and switching projects keep the initial unassigned draft", () => {
   const a = account();
   a.chat.draft = "before selecting a folder";

@@ -4,7 +4,43 @@ import { listen } from "@tauri-apps/api/event";
 import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes } from "./monitor.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
-export type Profile = { key: string; name: string; home: string };
+export type Profile = {
+  key: string;
+  name: string;
+  home: string;
+  group?: string;
+  tags?: string;
+  note?: string;
+};
+export function profileInfo(p: Profile) {
+  return {
+    name: p.name.trim(),
+    group: p.group?.trim() || "",
+    note: p.note?.trim() || "",
+    tags: [...new Set((p.tags || "").split(/[,，、\s]+/).filter(Boolean))].join(
+      " ",
+    ),
+  };
+}
+export function quotaLevel(a: Account, warning = 30, critical = 10) {
+  if (!a.ready) return "";
+  if (a.quotaBlocked) return "empty";
+  if (a.quota === undefined) return "";
+  return a.quota <= critical ? "critical" : a.quota <= warning ? "warning" : "";
+}
+export function alternative(a: Account) {
+  return [...accounts.values()]
+    .filter(
+      (b) =>
+        b !== a &&
+        b.ready &&
+        !b.busy &&
+        !b.sendBlocked &&
+        !b.quotaError &&
+        (b.quota ?? 0) > 0,
+    )
+    .sort((x, y) => y.quota! - x.quota!)[0];
+}
 type Packet = Record<string, any>;
 export type Entry = {
   id: string;
@@ -187,6 +223,37 @@ export class Account {
   private loaded = new Map<string, boolean>();
   private restarting = false;
   nativeOpening = false;
+  nativeAction = false;
+  nativeRequested = false;
+  nativeIssue = "";
+  async controlNative(action: "focus" | "close" | "restart") {
+    const close = action !== "focus";
+    if (
+      !this.ready ||
+      this.nativeOpening ||
+      this.nativeAction ||
+      (close && (this.busy || this.approval.length))
+    )
+      return;
+    const epoch = this.epoch;
+    this.nativeAction = true;
+    this.nativeIssue = "";
+    changed();
+    try {
+      await invoke("control_native", { key: this.key, epoch, close });
+      if (this.epoch !== epoch || !this.ready) return;
+      if (close) this.nativeRequested = false;
+      if (action === "restart" && !this.busy) {
+        await invoke("open_native", { key: this.key, epoch, threadId: null });
+        if (this.epoch === epoch) this.nativeRequested = true;
+      }
+    } catch (e) {
+      if (this.epoch === epoch) this.nativeIssue = explain(e).message;
+    } finally {
+      this.nativeAction = false;
+      changed();
+    }
+  }
   nativeThread: string | null = null;
   get activeModel() {
     return this.models.find(
@@ -264,11 +331,24 @@ export class Account {
       }
     }
   }
-  async openNative() {
-    if (!this.ready || this.nativeOpening || (this.busy && !this.turn)) return;
+  async openNative(launchOnly = false) {
+    if (
+      !this.ready ||
+      this.nativeOpening ||
+      this.nativeAction ||
+      (this.busy && !this.turn)
+    )
+      return;
+    this.nativeIssue = "";
     const c = this.chat,
-      threadId = (!this.busy && c.id) || null;
-    if (!this.busy && this.loaded.size && !(await this.connect(true))) return;
+      threadId = (!launchOnly && !this.busy && c.id) || null;
+    if (
+      !launchOnly &&
+      !this.busy &&
+      this.loaded.size &&
+      !(await this.connect(true))
+    )
+      return;
     if (!this.ready || this.chat !== c) return;
     const epoch = this.epoch;
     this.nativeOpening = true;
@@ -280,9 +360,13 @@ export class Account {
         c.attached = false;
         c.writable = false;
       }
-      this.nativeThread = threadId ?? "";
+      this.nativeRequested = true;
+      if (!launchOnly) this.nativeThread = threadId ?? "";
     } catch (e) {
-      if (epoch === this.epoch) this.error = explain(e).message;
+      if (epoch === this.epoch) {
+        this.nativeIssue = explain(e).message;
+        if (!launchOnly) this.error = this.nativeIssue;
+      }
     } finally {
       if (epoch === this.epoch) {
         this.nativeOpening = false;
@@ -327,7 +411,8 @@ export class Account {
       this.quotaBlocked ||
       this.quotaChecking ||
       this.modelUnavailable ||
-      this.nativeOpening
+      this.nativeOpening ||
+      this.nativeAction
     );
   }
   list: Entry[] = [];
@@ -630,8 +715,17 @@ export class Account {
     this.checkedReset = reset;
     await this.refreshQuota();
   }
+  private lastQuotaRead = 0;
+  async pollQuota(now = Date.now()) {
+    if (!this.ready || this.quotaChecking || this.busy || this.restarting)
+      return;
+    if (now - this.lastQuotaRead >= 300000) await this.refreshQuota();
+  }
+  recovered = false;
   async refreshQuota() {
     if (!this.ready || this.restarting || this.quotaChecking) return;
+    this.lastQuotaRead = Date.now();
+    const wasBlocked = this.quotaBlocked;
     const epoch = this.epoch,
       revision = this.usage.revision;
     this.quotaChecking = true;
@@ -646,6 +740,9 @@ export class Account {
         r.ordinaryUsageAllowed,
         this.usage.revision === revision,
       );
+      if (wasBlocked && !this.quotaBlocked && (this.quota ?? 0) > 0)
+        this.recovered = true;
+      if (this.quotaBlocked) this.recovered = false;
     } catch (error) {
       if (this.epoch === epoch) {
         if (explain(error).quota) this.usage.exhaust();
