@@ -46,6 +46,14 @@ export function alternative(a: Account) {
     .sort((x, y) => y.quota! - x.quota!)[0];
 }
 type Packet = Record<string, any>;
+class ReplyTimeout extends Error {
+  constructor(
+    public request: number,
+    method: string,
+  ) {
+    super(method + " 超时，请刷新历史核对结果");
+  }
+}
 export type Entry = {
   id: string;
   cwd: string;
@@ -148,6 +156,13 @@ export function relatedEntry(t: Entry, c: Conversation) {
   );
 }
 export class Conversation {
+  pendingCheck?: {
+    request: number;
+    checking: boolean;
+    idle: boolean;
+    note: string;
+    text: string;
+  };
   id = "";
   forkedFromId?: string;
   name = "新会话";
@@ -339,7 +354,7 @@ export class Account {
     }
   }
   async openNative(launchOnly = false) {
-    if (!launchOnly && this.failedOpen) return;
+    if (!launchOnly && (this.failedOpen || this.chat.pendingCheck)) return;
     if (
       !this.ready ||
       this.nativeOpening ||
@@ -409,6 +424,7 @@ export class Account {
     return (
       this.ready &&
       !this.failedOpen &&
+      !this.chat.pendingCheck &&
       (!this.busy || !!(this.submitted && this.turn))
     );
   }
@@ -421,6 +437,7 @@ export class Account {
   get sendBlocked() {
     return (
       !!this.failedOpen ||
+      !!this.chat.pendingCheck ||
       this.quotaBlocked ||
       this.quotaChecking ||
       this.modelUnavailable ||
@@ -475,6 +492,7 @@ export class Account {
   cursor = "";
   loading = false;
   private queuedRefresh = false;
+  private paged = false;
   failedOpen?: Entry;
   search = "";
   approval: Packet[] = [];
@@ -540,7 +558,7 @@ export class Account {
         timer = window.setTimeout(
           () => {
             timedOut = true;
-            reject(Error(method + " 超时，请刷新历史核对结果"));
+            reject(new ReplyTimeout(id, method));
           },
           method === "account/rateLimits/read" ||
             method === "model/list" ||
@@ -583,12 +601,30 @@ export class Account {
   }
   close(reason = "") {
     const epoch = this.epoch;
+    for (const c of new Set([this.chat, ...this.cache.values()])) {
+      if (c.pendingCheck)
+        c.pendingCheck = {
+          ...c.pendingCheck,
+          checking: false,
+          idle: false,
+          note: "连接已变化，请重新核对任务。",
+        };
+    }
     if (this.submitted || this.turn)
       this.trace.record("disconnected", {
         afterId: this.chat.id,
         turnId: this.turn,
       });
     if (this.submitted) {
+      if (!this.turn && !this.turnError && !this.chat.pendingCheck) {
+        this.chat.pendingCheck = {
+          request: -1,
+          checking: false,
+          idle: false,
+          note: "发送期间连接中断，请核对任务状态。",
+          text: this.submitted.text,
+        };
+      }
       const failure = this.turnError
         ? explain(this.turnError).message
         : "连接中断，任务状态未知。请先检查历史，避免重复发送。";
@@ -769,7 +805,13 @@ export class Account {
       const r = await this.rpc("account/rateLimits/read");
       if (this.epoch !== epoch) return;
       const snapshot = r.rateLimitsByLimitId?.codex ?? r.rateLimits;
-      this.usage.finishRead(snapshot, r.ordinaryUsageAllowed, revision);
+      if (!this.usage.finishRead(snapshot, r.ordinaryUsageAllowed, revision)) {
+        if (revision === this.usage.revision) {
+          this.quotaError = "未收到有效额度数据，请刷新额度。";
+          this.recovered = false;
+        }
+        return;
+      }
       this.lastQuotaSuccess = Date.now();
       if (!this.quotaBlocked) this.checkedReset = undefined;
       this.recovered =
@@ -800,10 +842,9 @@ export class Account {
         !c.failures.size &&
         !c.model &&
         !c.effort &&
-        !c.lastSend &&
-        !c.task?.started &&
+        !c.pendingCheck &&
         !c.writable &&
-        !c.attached
+        (!c.task || !!c.task.outcome)
       )
         this.cache.delete(key);
     }
@@ -849,12 +890,23 @@ export class Account {
         ...(more ? { cursor: this.cursor } : {}),
       });
       if (epoch !== this.epoch) return;
-      this.list = [
-        ...new Map<string, Entry>(
-          [...(more ? this.list : []), ...r.data].map((e) => [e.id, e]),
-        ).values(),
-      ];
-      this.cursor = r.nextCursor || "";
+      // A background page-one refresh must not rewind an expanded history.
+      const retain = !more && this.paged && !!r.nextCursor;
+      const page = new Map<string, Entry>(r.data.map((e: Entry) => [e.id, e]));
+      if (retain) {
+        for (const old of this.list)
+          if (!page.has(old.id)) page.set(old.id, old);
+      }
+      this.list = more
+        ? [
+            ...new Map([
+              ...this.list.map((e) => [e.id, e] as const),
+              ...page,
+            ]).values(),
+          ]
+        : [...page.values()];
+      if (!retain) this.cursor = r.nextCursor || "";
+      this.paged = more || retain;
       void this.checkSources(epoch);
       this.trace.record(
         "refresh",
@@ -905,7 +957,13 @@ export class Account {
     changed();
   }
   async open(e: Entry) {
-    if (this.busy || !this.ready || this.nativeOpening) return;
+    if (this.busy || !this.ready) return;
+    if (this.nativeOpening) {
+      this.failedOpen = { ...e };
+      this.error = "打开会话失败。原生窗口正在启动，请稍后重新打开。";
+      changed();
+      return;
+    }
     this.trace.begin();
     this.trace.record("open", { beforeId: this.chat.id, threadId: e.id });
     // Keep the target locked even if a disconnect invalidates this read's epoch.
@@ -1000,6 +1058,76 @@ export class Account {
         changed();
       }
     }
+  }
+  async checkSubmission() {
+    const c = this.chat,
+      state = c.pendingCheck,
+      epoch = this.epoch;
+    if (!state || !this.ready || state.checking || !c.id) return;
+    state.checking = true;
+    state.idle = false;
+    state.note = "正在核对原会话的任务状态…";
+    changed();
+    try {
+      const { thread } = await this.rpc("thread/read", {
+        threadId: c.id,
+        includeTurns: true,
+      });
+      if (this.epoch !== epoch || c.pendingCheck !== state) return;
+      if (thread?.id !== c.id || !Array.isArray(thread.turns)) throw Error();
+      const last = thread.turns.at(-1);
+      if (
+        thread.status?.type === "active" ||
+        last?.status === "inProgress" ||
+        this.approval.length
+      ) {
+        state.note = "原会话有任务进行中，暂不可重发。请等待任务完成后核对。";
+      } else if (
+        (!last || Object.hasOwn(outcomes, last.status)) &&
+        (!thread.status || thread.status.type === "idle")
+      ) {
+        state.idle = true;
+        const same = last?.items?.some(
+          (i: Packet) =>
+            i.type === "userMessage" &&
+            i.content?.some(
+              (x: Packet) => x.type === "text" && x.text === state.text,
+            ),
+        );
+        state.note = same
+          ? "最近一轮包含相同提问，可能已执行。请查看历史，避免重复提交。"
+          : "未发现运行中的任务，仍需检查历史确认是否已执行。";
+      } else state.note = "服务尚未确认空闲，请稍后重新核对。";
+    } catch {
+      state.note = "核对失败，仍暂停发送。请稍后重试。";
+    } finally {
+      state.checking = false;
+      changed();
+    }
+  }
+  async reviewSubmission() {
+    const c = this.chat,
+      state = c.pendingCheck;
+    if (
+      !this.ready ||
+      !state?.idle ||
+      state.checking ||
+      this.approval.length ||
+      this.turn
+    )
+      return;
+    // Reload the server's history. Never automatically resend the saved text.
+    if (!c.draft) c.draft = state.text;
+    c.pendingCheck = undefined;
+    c.attached = false;
+    this.submitted =
+      this.earlyPlan =
+      this.earlyUsage =
+      this.turnError =
+        undefined;
+    this.busy = false;
+    this.doing = "";
+    await this.reloadCurrent();
   }
   send() {
     return this.submit(false);
@@ -1214,6 +1342,25 @@ export class Account {
       if (
         pending &&
         this.submitted === pending &&
+        epoch === this.epoch &&
+        !this.turn &&
+        (e instanceof ReplyTimeout ||
+          (e instanceof Error && e.message === "未收到运行标识"))
+      ) {
+        c.pendingCheck = {
+          request: e instanceof ReplyTimeout ? e.request : -1,
+          checking: false,
+          idle: false,
+          note: "",
+          text,
+        };
+        this.doing = "任务状态待确认";
+        void this.checkSubmission();
+        return;
+      }
+      if (
+        pending &&
+        this.submitted === pending &&
         !this.turn &&
         this.chat === c &&
         this.busy &&
@@ -1240,6 +1387,7 @@ export class Account {
   }
   private beginTurn(id: string) {
     if (!id || this.turn || !this.submitted) return;
+    this.chat.pendingCheck = undefined;
     this.turn = id;
     this.trace.record("accepted", { afterId: this.chat.id, turnId: id });
     if (this.chat.lastSend) this.chat.lastSend.turnId = id;
@@ -1345,6 +1493,20 @@ export class Account {
       c = this.chat;
     if (!m.method) {
       const call = this.calls.get(m.id);
+      if (
+        !call &&
+        c.pendingCheck &&
+        c.pendingCheck.request === m.id &&
+        this.busy &&
+        this.submitted &&
+        m.result?.turn?.id
+      ) {
+        const late = m.result.turn;
+        this.beginTurn(late.id);
+        if (Object.hasOwn(outcomes, late.status)) this.finish(late);
+        changed();
+        return;
+      }
       if (m.error)
         call?.reject(
           Object.assign(Error(m.error.message), {
@@ -1589,7 +1751,18 @@ export class BrowserLogin {
       if (this.cancelling) throw Error("已取消登录");
       const hash = await ownerHash(profile, email);
       if (this.cancelling) throw Error("已取消登录");
-      verifyIdentity(email, current, hash);
+      try {
+        verifyIdentity(email, current, hash);
+      } catch (e) {
+        if (current?.profile.ownerHash) {
+          current.needsLogin = current.identityConflict = true;
+          current.error =
+            "登录身份不符，已停止连接。原账号目录可能已更新，请使用原账号邮箱重新授权恢复。";
+          changed();
+          throw Error(current.error);
+        }
+        throw e;
+      }
       const account = current ?? new Account(profile);
       account.profile.ownerHash = hash;
       account.email = email;

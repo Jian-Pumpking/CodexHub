@@ -114,6 +114,24 @@ export function explain(error: unknown) {
 // Keep a denial until a fresh usage read confirms recovery. A reset time
 // or a sparse account/rateLimits/updated event alone is not permission.
 export class Usage {
+  private periods: Snapshot = {};
+  // A push notification can contain a single window. Unspecified windows
+  // remain valid until an authoritative read replaces the snapshot.
+  private mergeWindows(base: Snapshot, patch: Snapshot): Snapshot {
+    const merged = { ...base };
+    for (const key of ["primary", "secondary"] as const) {
+      const next = patch[key];
+      if (next && Number.isFinite(next.usedPercent))
+        merged[key] = { ...base[key], ...next };
+    }
+    const cap = patch.individualLimit;
+    if (
+      cap &&
+      (cap.limit === "unlimited" || Number.isFinite(cap.remainingPercent))
+    )
+      merged.individualLimit = cap;
+    return merged;
+  }
   // A read can complete after one or more newer progress events.
   private progress?: Snapshot;
   beginRead() {
@@ -132,12 +150,15 @@ export class Usage {
       snapshot?.rateLimitReachedType ||
       quotaDetails(snapshot).some((w) => w.remaining === 0);
     const current = this.revision === revision;
-    if (!current && !denial) return;
+    if (!current && !denial) return false;
+    // A progress event cannot supply the missing evidence for recovery.
+    if (!denial && !quotaDetails(snapshot).length) return false;
     this.update(
-      denial ? snapshot : { ...snapshot, ...newer },
+      denial ? snapshot : this.mergeWindows(snapshot ?? {}, newer ?? {}),
       allowed,
       current,
     );
+    return true;
   }
   details: QuotaDetail[] = [];
   remaining?: number;
@@ -159,20 +180,14 @@ export class Usage {
     allowed?: boolean | null,
     fromRead = false,
   ) {
-    if (this.progress && !fromRead && q) {
-      for (const key of ["primary", "secondary"] as const)
-        if (Number.isFinite(q[key]?.usedPercent)) this.progress[key] = q[key];
-      if (
-        q.individualLimit &&
-        Number.isFinite(q.individualLimit.remainingPercent)
-      )
-        this.progress.individualLimit = q.individualLimit;
-    }
+    if (this.progress && !fromRead && q)
+      this.progress = this.mergeWindows(this.progress, q);
+    this.periods = this.mergeWindows(fromRead ? {} : this.periods, q ?? {});
     if (allowed === false) this.denied = true;
     if (fromRead && allowed === true) this.denied = false;
     if (q?.spendControlReached === true) this.spendBlocked = true;
     if (fromRead && q?.spendControlReached === false) this.spendBlocked = false;
-    const windows = quotaDetails(q);
+    const windows = quotaDetails(this.periods);
     const left = windows.length
       ? Math.min(...windows.map((w) => w.remaining))
       : undefined;

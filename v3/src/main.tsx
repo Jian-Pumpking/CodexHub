@@ -2,6 +2,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
   memo,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useState,
@@ -10,8 +12,6 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
-import Markdown from "react-markdown";
-import gfm from "remark-gfm";
 import {
   ArrowUp,
   ArrowDown,
@@ -83,7 +83,7 @@ import {
 import "./style.css";
 import "./center.css";
 
-import { loadProfiles, storeProfiles } from "./profiles";
+import { loadProfiles, storeProfiles, ownerHash } from "./profiles";
 const config = loadProfiles(localStorage);
 const profiles = config.rows;
 function save() {
@@ -111,6 +111,11 @@ function Logo() {
     </svg>
   );
 }
+const ReplyMarkdown = lazy(() =>
+  import("./ReplyMarkdown").catch(() => ({
+    default: ({ text }: { text: string }) => <>{text}</>,
+  })),
+);
 const Bubble = memo(function Bubble(
   m: Message & { restore: (text: string) => void; disabled: boolean },
 ) {
@@ -125,19 +130,9 @@ const Bubble = memo(function Bubble(
       )}
       <section className={m.streaming ? "streaming" : undefined}>
         {m.role === "assistant" && !m.streaming ? (
-          <Markdown
-            remarkPlugins={[gfm]}
-            components={{
-              img: ({ alt }) => <span>{alt || "图片"}</span>,
-              a: ({ children, href }) => (
-                <span title={href}>
-                  {children} {href}
-                </span>
-              ),
-            }}
-          >
-            {m.text}
-          </Markdown>
+          <Suspense fallback={m.text}>
+            <ReplyMarkdown text={m.text} />
+          </Suspense>
         ) : (
           m.text
         )}
@@ -449,6 +444,7 @@ function App() {
     "idle" | "browser" | "cancel" | "import" | "disconnect"
   >("idle");
   const [problem, setProblem] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const intent = useRef(0);
   const [collapsed, fold] = useState<string[]>([]),
@@ -463,7 +459,7 @@ function App() {
     input = useRef<HTMLTextAreaElement>(null);
   const restore = useCallback(
     (text: string) => {
-      if (a.busy || a.failedOpen || a.chat !== c) return;
+      if (a.busy || a.failedOpen || c.pendingCheck || a.chat !== c) return;
       if (
         c.draft &&
         c.draft !== text &&
@@ -586,6 +582,7 @@ function App() {
     dialog("账号管理");
   }
   function manage(v?: Account, signIn = false) {
+    setLoginEmail("");
     intent.current++;
     login.reset();
     setProblem("");
@@ -611,6 +608,20 @@ function App() {
     if (pending || !edit.name.trim() || editing?.busy) return;
     setProblem("");
     try {
+      if (editing?.profile.ownerHash) {
+        setPhase("disconnect");
+        if (
+          (await ownerHash(editing.profile, loginEmail)) !==
+          editing.profile.ownerHash
+        )
+          throw Error(
+            "邮箱与绑定身份不符，未启动授权。请使用原邮箱或添加新账号。",
+          );
+        const managed = await invoke<string[]>("native_status");
+        if (managed.includes(editing.key))
+          throw Error("请先关闭此账号的托管原生窗口，再重新授权。");
+        if (editing.busy) throw Error("账号正在执行任务，请稍后重试。");
+      }
       if (editing?.ready) {
         setPhase("disconnect");
         await editing.close();
@@ -686,7 +697,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 15</span>
+        <span className="alpha">Alpha 16</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -968,7 +979,7 @@ function App() {
                   items.map((t) => (
                     <button
                       key={t.id}
-                      disabled={a.busy}
+                      disabled={a.busy || a.nativeOpening}
                       title={title(t)}
                       className={"thread " + (t.id === c.id ? "active" : "")}
                       onClick={() => a.open(t)}
@@ -1031,6 +1042,7 @@ function App() {
             disabled={
               !a.ready ||
               !!a.failedOpen ||
+              !!c.pendingCheck ||
               a.nativeOpening ||
               a.nativeAction ||
               (a.busy && !a.turn)
@@ -1101,6 +1113,35 @@ function App() {
             </button>
           </div>
         )}
+        {c.pendingCheck && a.ready && !a.failedOpen && (
+          <div className="targetWarning" role="alert">
+            <div>
+              <strong>任务状态待确认 · {c.id.slice(-6)}</strong>
+              <span>{c.pendingCheck.note}</span>
+            </div>
+            <button
+              disabled={c.pendingCheck.checking}
+              onClick={() => void a.checkSubmission()}
+            >
+              核对状态
+            </button>
+            {c.pendingCheck.idle && (
+              <button
+                disabled={!!a.approval.length}
+                onClick={() => {
+                  if (
+                    confirm(
+                      "将重新读取服务端历史并保留草稿。请核对是否已执行，避免重复发送。",
+                    )
+                  )
+                    void a.reviewSubmission();
+                }}
+              >
+                查看历史并解除暂停
+              </button>
+            )}
+          </div>
+        )}
         {a.failedOpen && a.ready && !a.busy && (
           <div className="targetWarning" role="alert">
             <div>
@@ -1115,7 +1156,7 @@ function App() {
               </span>
             </div>
             <button
-              disabled={a.busy}
+              disabled={a.busy || a.nativeOpening}
               onClick={() => void a.open(a.failedOpen!)}
             >
               重新打开
@@ -1219,7 +1260,7 @@ function App() {
                     return (
                       <button
                         key={String(label)}
-                        disabled={a.busy || !!a.failedOpen}
+                        disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
                         onClick={() => {
                           c.draft += String(text);
                           changed();
@@ -1396,7 +1437,7 @@ function App() {
               <div className="tools composerTools">
                 <button
                   className="chooseDir"
-                  disabled={a.busy || !!a.failedOpen}
+                  disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
                   title={c.dir}
                   onClick={choose}
                 >
@@ -1679,6 +1720,22 @@ function App() {
                     {editing.error}
                   </div>
                 )}
+                {editing.profile.ownerHash && (
+                  <>
+                    <label htmlFor="boundEmail">核对原账号邮箱</label>
+                    <input
+                      type="email"
+                      id="boundEmail"
+                      value={loginEmail}
+                      placeholder="请输入原账号邮箱"
+                      autoComplete="off"
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                    />
+                    <small>
+                      请关闭此账号的原生窗口，在浏览器中选择同一邮箱。选错后请用原邮箱重新登录以恢复目录的登录状态。
+                    </small>
+                  </>
+                )}
                 {editing.ready && (
                   <p>继续会先断开这个标签，其他账号不受影响。</p>
                 )}
@@ -1701,7 +1758,11 @@ function App() {
                 )}
                 <button
                   className="primary signIn"
-                  disabled={editing.busy || pending}
+                  disabled={
+                    editing.busy ||
+                    pending ||
+                    (!!editing.profile.ownerHash && !loginEmail.trim())
+                  }
                   onClick={startLogin}
                 >
                   <LogIn />

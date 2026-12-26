@@ -1237,10 +1237,14 @@ test("quota details show actual periods and an independent personal cap", () => 
     { label: "个人限额", remaining: 32, resetsAt: 140 },
   ]);
   assert.equal(a.quota, 32);
-  a.usage.update({
-    primary: { usedPercent: 10 },
-    individualLimit: { limit: "unlimited", remainingPercent: 0 },
-  });
+  a.usage.update(
+    {
+      primary: { usedPercent: 10 },
+      individualLimit: { limit: "unlimited", remainingPercent: 0 },
+    },
+    true,
+    true,
+  );
   assert.deepEqual(
     a.usage.details.map((v) => v.label),
     ["主要限额"],
@@ -2266,4 +2270,189 @@ test("disconnect during a pending history read keeps the old draft locked on rec
   assert.ok(a.sendBlocked && !a.canCompose);
   assert.equal(a.failedOpen.id, "wanted");
   assert.equal(a.chat.draft, "keep");
+});
+test("history clicks during native launch cannot silently redirect a send", async () => {
+  const a = account();
+  a.fresh("D:/one");
+  a.chat.draft = "keep";
+  let release;
+  native = () => new Promise((ok) => (release = ok));
+  const pending = a.openNative();
+  const calls = replyOn(a, () => ({}));
+  await a.open({ id: "target", cwd: "D:/two" });
+  release();
+  await pending;
+  await a.send();
+  assert.ok(a.sendBlocked);
+  assert.equal(a.failedOpen.id, "target");
+  assert.equal(a.chat.draft, "keep");
+  assert.equal(calls.length, 0);
+});
+
+test("partial quota updates retain restrictive windows and cap until a complete read", () => {
+  const a = account();
+  a.usage.update(
+    {
+      primary: { usedPercent: 25 },
+      secondary: { usedPercent: 98, windowDurationMins: 10080, resetsAt: 200 },
+      individualLimit: { limit: "limited", remainingPercent: 10 },
+    },
+    true,
+    true,
+  );
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 26 } },
+  });
+  assert.equal(a.quota, 2);
+  assert.equal(a.usage.details.length, 3);
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { secondary: { usedPercent: 15 } },
+  });
+  assert.equal(a.usage.details[1].resetsAt, 200);
+  assert.equal(a.quota, 10);
+});
+
+test("empty read plus positive event cannot recover an exhausted account", async () => {
+  for (const result of [
+    {},
+    { rateLimits: {} },
+    { ordinaryUsageAllowed: true },
+  ]) {
+    const a = account();
+    a.usage.exhaust();
+    write = (p) => {
+      notify(a, "account/rateLimits/updated", {
+        rateLimits: { primary: { usedPercent: 15 } },
+      });
+      a.receive({ id: p.id, result });
+    };
+    await a.refreshQuota();
+    assert.ok(a.quotaBlocked && !a.recovered && a.quotaError);
+    assert.equal(a.lastQuotaSuccess, 0);
+  }
+});
+
+test("a queued refresh updates first page without losing older IDs or rewinding cursor", async () => {
+  const a = account();
+  a.list = [{ id: "one" }];
+  a.cursor = "two";
+  let p;
+  write = (req) => {
+    p = req;
+  };
+  const load = a.refresh(true);
+  await a.refresh();
+  a.receive({
+    id: p.id,
+    result: { data: [{ id: "two" }], nextCursor: "three" },
+  });
+  await load;
+  a.receive({
+    id: p.id,
+    result: {
+      data: [{ id: "new" }, { id: "one", name: "fresh" }],
+      nextCursor: "two",
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    a.list.map((t) => t.id),
+    ["new", "one", "two"],
+  );
+  assert.equal(a.list[1].name, "fresh");
+  assert.equal(a.cursor, "three");
+});
+
+async function expireSubmission(a, thread) {
+  prepare(a, "once");
+  const calls = replyOn(a, (p) =>
+    p.method === "thread/read"
+      ? { thread }
+      : p.method === "thread/list"
+        ? { data: [] }
+        : undefined,
+  );
+  const timer = window.setTimeout;
+  let expire;
+  try {
+    window.setTimeout = (fn, ms) => {
+      expire = fn;
+      return 0;
+    };
+    const pending = a.send();
+    window.setTimeout = timer;
+    expire();
+    await pending;
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    window.setTimeout = timer;
+  }
+  return calls;
+}
+
+test("a late start event or reply reattaches a timed-out submission without resending", async () => {
+  for (const event of [true, false]) {
+    const a = account();
+    const calls = await expireSubmission(a, {
+      id: "thread",
+      status: { type: "active" },
+      turns: [],
+    });
+    assert.ok(a.sendBlocked && a.busy && !a.chat.pendingCheck.idle);
+    await a.reviewSubmission();
+    await a.send();
+    const turn = { id: "late", status: "inProgress" };
+    if (event) notify(a, "turn/started", { turn });
+    else a.receive({ id: calls[0].id, result: { turn } });
+    assert.equal(a.turn, "late");
+    assert.ok(!a.chat.pendingCheck);
+    await a.send();
+    assert.deepEqual(
+      calls.map((p) => p.method),
+      ["turn/start", "thread/read"],
+    );
+    notify(a, "turn/completed", { turn: { id: "late", status: "completed" } });
+    assert.ok(!a.busy);
+  }
+});
+
+test("timeout needs confirmed idle history and a manual decision before editing", async () => {
+  const a = account();
+  const history = {
+    id: "thread",
+    cwd: "D:/src",
+    turns: [],
+    status: { type: "idle" },
+  };
+  const calls = await expireSubmission(a, history);
+  assert.ok(a.chat.pendingCheck.idle && !a.canCompose);
+  await a.send();
+  await a.reviewSubmission();
+  assert.ok(!a.busy && !a.sendBlocked);
+  assert.equal(a.chat.draft, "once");
+  assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+});
+
+test("unknown or mismatched history after timeout never unlocks resending", async () => {
+  const a = account();
+  await expireSubmission(a, { id: "other", turns: [] });
+  await a.reviewSubmission();
+  assert.ok(a.sendBlocked);
+  await a.close();
+  assert.ok(a.chat.pendingCheck && !a.chat.pendingCheck.idle);
+});
+
+test("idle cleanup evicts completed used sessions but keeps unsent drafts", () => {
+  const a = account();
+  for (let i = 0; i < 60; i++) {
+    a.fresh("D:/" + i);
+    a.chat.lastSend = { target: String(i) };
+    a.chat.attached = true;
+    a.chat.task = new TurnMonitor("task" + i, 1);
+    a.chat.task.finish("completed", 5);
+    if (i === 0) a.chat.draft = "keep";
+  }
+  a.releaseIdle();
+  assert.equal(a.cache.size, 32);
+  assert.ok([...a.cache.values()].some((c) => c.draft === "keep"));
 });
