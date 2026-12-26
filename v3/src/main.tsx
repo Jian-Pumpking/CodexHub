@@ -9,6 +9,7 @@ import {
   useLayoutEffect,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
 import {
@@ -82,15 +83,22 @@ import {
 import "./style.css";
 import "./center.css";
 
-const profiles: Profile[] = JSON.parse(localStorage.hubProfiles || "null") || [
-  { key: "a", name: "主账号", home: "~/.codex" },
-  { key: "b", name: "副账号", home: "~/.codex-second" },
-];
-for (const p of profiles) accounts.set(p.key, new Account(p));
-const save = () =>
-  (localStorage.hubProfiles = JSON.stringify(
-    [...accounts.values()].map((a) => a.profile),
-  ));
+import { loadProfiles, storeProfiles } from "./profiles";
+const config = loadProfiles(localStorage);
+const profiles = config.rows;
+function save() {
+  try {
+    storeProfiles(
+      localStorage,
+      [...accounts.values()].map((a) => a.profile),
+    );
+  } catch {
+    config.warning =
+      "账号配置保存失败，请检查本机存储空间。重启后可能需要重新核对身份。";
+    changed();
+  }
+}
+for (const p of profiles) accounts.set(p.key, new Account(p, save));
 const colors = ["#6854db", "#148673", "#c16536", "#456fbb", "#bb578f"];
 const letter = (a: Account) =>
   String.fromCharCode(65 + [...accounts.keys()].indexOf(a.key));
@@ -455,7 +463,7 @@ function App() {
     input = useRef<HTMLTextAreaElement>(null);
   const restore = useCallback(
     (text: string) => {
-      if (a.busy || a.chat !== c) return;
+      if (a.busy || a.failedOpen || a.chat !== c) return;
       if (
         c.draft &&
         c.draft !== text &&
@@ -556,7 +564,7 @@ function App() {
     groups.get(t.cwd)!.push(t);
   }
   async function choose() {
-    if (a.busy) return;
+    if (a.busy || a.failedOpen) return;
     const dir = await pick();
     if (!dir || !a.ready || a.busy || a.chat !== c) return;
     if (
@@ -565,7 +573,9 @@ function App() {
       !confirm("切换到其他项目会进入新会话，原会话和草稿将保留。确定切换？")
     )
       return;
-    a.fresh(dir, true);
+    // Commit the new project's controlled input before focus or typing can
+    // reach the previous conversation after the asynchronous folder picker.
+    flushSync(() => a.fresh(dir, true));
     input.current?.focus();
   }
   const editing = accounts.get(edit.key);
@@ -640,6 +650,7 @@ function App() {
     setProblem("");
     try {
       const account = await importProfile(edit.name, edit.home);
+      account.persist = save;
       Object.assign(account.profile, profileInfo(edit));
       save();
       void enter(account);
@@ -675,7 +686,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 14</span>
+        <span className="alpha">Alpha 15</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -1019,6 +1030,7 @@ function App() {
             className="nativeButton"
             disabled={
               !a.ready ||
+              !!a.failedOpen ||
               a.nativeOpening ||
               a.nativeAction ||
               (a.busy && !a.turn)
@@ -1076,25 +1088,66 @@ function App() {
               </button>
             </div>
           )}
-        {(a.error || c.sendError) && (
-          <div className="error">
-            {a.error || c.sendError}
-            {!a.ready && !a.busy && (
-              <button onClick={() => void enter(a)}>
-                {a.needsLogin ? "登录账号" : "重新连接"}
-              </button>
-            )}
+        {config.warning && (
+          <div className="targetWarning" role="alert">
+            <div>{config.warning}</div>
             <button
               onClick={() => {
-                if (a.error) a.error = "";
-                else c.sendError = "";
+                config.warning = "";
                 changed();
               }}
             >
-              <X />
+              知道了
             </button>
           </div>
         )}
+        {a.failedOpen && a.ready && !a.busy && (
+          <div className="targetWarning" role="alert">
+            <div>
+              <strong>
+                未打开「{title(a.failedOpen)}」 · {a.failedOpen.id.slice(-6)}
+              </strong>
+              <span>
+                {a.error.startsWith("打开会话失败。")
+                  ? a.error.slice(7)
+                  : "下方仍是之前的会话。"}{" "}
+                已暂停发送。
+              </span>
+            </div>
+            <button
+              disabled={a.busy}
+              onClick={() => void a.open(a.failedOpen!)}
+            >
+              重新打开
+            </button>
+            <button
+              disabled={a.busy}
+              onClick={() => a.fresh(a.failedOpen!.cwd || "")}
+            >
+              新建会话
+            </button>
+          </div>
+        )}
+        {!(a.ready && a.failedOpen && a.error.startsWith("打开会话失败。")) &&
+          (a.error || c.sendError) && (
+            <div className="error">
+              {a.error || c.sendError}
+              {!a.ready && !a.busy && (
+                <button onClick={() => void enter(a)}>
+                  {a.needsLogin ? "登录账号" : "重新连接"}
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  if (a.error) a.error = "";
+                  else c.sendError = "";
+                  changed();
+                }}
+              >
+                <X />
+              </button>
+            </div>
+          )}
         <div
           className="log"
           ref={log}
@@ -1166,7 +1219,7 @@ function App() {
                     return (
                       <button
                         key={String(label)}
-                        disabled={a.busy}
+                        disabled={a.busy || !!a.failedOpen}
                         onClick={() => {
                           c.draft += String(text);
                           changed();
@@ -1343,7 +1396,7 @@ function App() {
               <div className="tools composerTools">
                 <button
                   className="chooseDir"
-                  disabled={a.busy}
+                  disabled={a.busy || !!a.failedOpen}
                   title={c.dir}
                   onClick={choose}
                 >

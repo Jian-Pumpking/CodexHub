@@ -2083,3 +2083,187 @@ test("another client's writer lock keeps the original ID and draft with an actio
   assert.match(a.chat.sendError, /另一个窗口/);
   assert.equal(a.chat.draft, "pending");
 });
+test("failed history selection blocks both new and attached sends, including copies, until retry", async () => {
+  for (const attached of [false, true]) {
+    const a = account();
+    a.fresh("D:/one");
+    if (attached) prepare(a);
+    const old = a.chat;
+    old.draft = "keep";
+    const target = { id: "wanted", cwd: "D:/one", name: "wanted" };
+    const calls = [];
+    write = (p) => {
+      calls.push(p.method);
+      a.receive({ id: p.id, error: { message: "network" } });
+    };
+    await a.open(target);
+    a.error = "";
+    assert.equal(a.canCompose, false);
+    assert.equal(a.sendBlocked, true);
+    a.fresh("D:/else", true);
+    await a.send();
+    await a.sendCopy(old.id);
+    await a.openNative();
+    assert.deepEqual(calls, ["thread/read"]);
+    assert.equal(old.draft, "keep");
+    assert.equal(a.chat, old);
+    write = (p) =>
+      a.receive({
+        id: p.id,
+        result: { thread: { id: "wanted", cwd: target.cwd, turns: [] } },
+      });
+    await a.open(a.failedOpen);
+    assert.equal(a.chat.id, "wanted");
+    assert.ok(!a.failedOpen && a.canCompose);
+  }
+});
+
+test("explicit new chat releases a failed-open guard only for that account", async () => {
+  const a = account(),
+    b = account("b");
+  write = (p) => a.receive({ id: p.id, result: { thread: { id: "wrong" } } });
+  await a.open({ id: "wanted" });
+  assert.ok(a.sendBlocked && !b.sendBlocked);
+  a.fresh("D:/explicit");
+  assert.equal(a.sendBlocked, false);
+});
+
+test("old usage read keeps newer window percentages and fills other windows", async () => {
+  const a = account();
+  let id;
+  write = (p) => {
+    id = p.id;
+  };
+  const read = a.refreshQuota();
+  for (const usedPercent of [30, 95])
+    notify(a, "account/rateLimits/updated", {
+      rateLimits: { primary: { usedPercent } },
+    });
+  a.receive({
+    id,
+    result: {
+      rateLimits: {
+        primary: { usedPercent: 10 },
+        secondary: { usedPercent: 20 },
+      },
+    },
+  });
+  await read;
+  assert.equal(a.quota, 5);
+  assert.deepEqual(
+    a.usage.details.map((x) => x.remaining),
+    [5, 80],
+  );
+});
+
+test("concurrent refresh requests coalesce into one fresh first page even after errors", async () => {
+  for (const failed of [false, true]) {
+    const a = account();
+    const calls = [];
+    write = (p) => {
+      calls.push(p);
+    };
+    a.cursor = "next";
+    const first = a.refresh(true);
+    await a.refresh();
+    await a.refresh();
+    assert.equal(calls.length, 1);
+    a.receive({
+      id: calls[0].id,
+      ...(failed
+        ? { error: { message: "timeout" } }
+        : { result: { data: [] } }),
+    });
+    await first;
+    assert.equal(calls.length, 2);
+    assert.ok(!calls[1].params.cursor);
+    a.receive({
+      id: calls[1].id,
+      result: { data: [{ id: "latest", cwd: "D:/one" }] },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(a.list[0].id, "latest");
+    assert.ok(!a.loading);
+  }
+});
+
+test("profile recovery validates records, preserves damaged input and uses a backup", async () => {
+  const { loadProfiles, storeProfiles, defaults } =
+    await import("../src/profiles.ts");
+  const map = new Map();
+  const storage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+  };
+  assert.equal(loadProfiles(storage).warning, "");
+  const rows = defaults();
+  rows[0].name = "work";
+  storeProfiles(storage, rows);
+  for (const invalid of [
+    "[",
+    "[]",
+    "null",
+    JSON.stringify([rows[0], rows[0]]),
+    JSON.stringify([{ ...rows[0], ownerHash: "bad" }]),
+  ]) {
+    map.set("hubProfiles", invalid);
+    const loaded = loadProfiles(storage);
+    assert.ok(loaded.warning);
+    assert.deepEqual(loaded.rows, rows);
+    storeProfiles(storage, loaded.rows);
+    assert.equal(map.get("hubProfilesDamaged"), invalid);
+  }
+});
+
+test("a restarted profile rejects a changed login before loading history", async () => {
+  const { ownerHash } = await import("../src/profiles.ts");
+  const a = account();
+  a.ready = false;
+  a.profile.ownerHash = await ownerHash(a.profile, "A@example.test");
+  assert.equal(
+    await ownerHash(a.profile, "a@example.test"),
+    a.profile.ownerHash,
+  );
+  const calls = [];
+  write = (p) => {
+    calls.push(p.method);
+    if (p.id !== undefined)
+      a.receive({
+        id: p.id,
+        result:
+          p.method === "account/read"
+            ? { account: { type: "chatgpt", email: "other@example.test" } }
+            : {},
+      });
+  };
+  assert.equal(await a.connect(), false);
+  assert.ok(a.identityConflict && !a.ready);
+  assert.ok(!calls.includes("thread/list"));
+});
+
+test("idle cleanup evicts surplus empty chats without losing drafts or current chat", () => {
+  const a = account();
+  a.fresh("D:/draft");
+  const draft = a.chat;
+  draft.draft = "save";
+  for (let i = 0; i < 70; i++) a.fresh("D:/" + i);
+  const active = a.chat;
+  a.releaseIdle();
+  assert.equal(a.cache.size, 32);
+  assert.ok([...a.cache.values()].includes(draft));
+  assert.ok([...a.cache.values()].includes(active));
+});
+test("disconnect during a pending history read keeps the old draft locked on reconnect", async () => {
+  const a = account();
+  a.fresh("D:/one");
+  a.chat.draft = "keep";
+  write = () => {};
+  const pending = a.open({ id: "wanted", cwd: "D:/one" });
+  await a.close();
+  await pending;
+  a.ready = true;
+  a.epoch = "second";
+  assert.ok(a.sendBlocked && !a.canCompose);
+  assert.equal(a.failedOpen.id, "wanted");
+  assert.equal(a.chat.draft, "keep");
+});

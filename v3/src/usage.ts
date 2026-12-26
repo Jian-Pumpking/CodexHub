@@ -114,6 +114,31 @@ export function explain(error: unknown) {
 // Keep a denial until a fresh usage read confirms recovery. A reset time
 // or a sparse account/rateLimits/updated event alone is not permission.
 export class Usage {
+  // A read can complete after one or more newer progress events.
+  private progress?: Snapshot;
+  beginRead() {
+    this.progress = {};
+  }
+  finishRead(
+    snapshot: Snapshot | undefined,
+    allowed: boolean | null | undefined,
+    revision: number,
+  ) {
+    const newer = this.progress;
+    this.progress = undefined;
+    const denial =
+      allowed === false ||
+      snapshot?.spendControlReached ||
+      snapshot?.rateLimitReachedType ||
+      quotaDetails(snapshot).some((w) => w.remaining === 0);
+    const current = this.revision === revision;
+    if (!current && !denial) return;
+    this.update(
+      denial ? snapshot : { ...snapshot, ...newer },
+      allowed,
+      current,
+    );
+  }
   details: QuotaDetail[] = [];
   remaining?: number;
   resetAt?: number;
@@ -134,6 +159,15 @@ export class Usage {
     allowed?: boolean | null,
     fromRead = false,
   ) {
+    if (this.progress && !fromRead && q) {
+      for (const key of ["primary", "secondary"] as const)
+        if (Number.isFinite(q[key]?.usedPercent)) this.progress[key] = q[key];
+      if (
+        q.individualLimit &&
+        Number.isFinite(q.individualLimit.remainingPercent)
+      )
+        this.progress.individualLimit = q.individualLimit;
+    }
     if (allowed === false) this.denied = true;
     if (fromRead && allowed === true) this.denied = false;
     if (q?.spendControlReached === true) this.spendBlocked = true;

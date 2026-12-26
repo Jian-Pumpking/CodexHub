@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.14";
+export const hubVersion = "3.0.0-alpha.15";
 type Fields = {
   method?: string;
   request?: number;

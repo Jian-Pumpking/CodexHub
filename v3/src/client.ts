@@ -4,7 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes } from "./monitor.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
+import { ownerHash } from "./profiles.ts";
 export type Profile = {
+  ownerHash?: string;
   key: string;
   name: string;
   home: string;
@@ -182,9 +184,12 @@ export const listening = listen<{ key: string; epoch: string; msg: Packet }>(
   throw Error("请在 Tauri 桌面应用中运行");
 });
 
-function verifyIdentity(email: string, target?: Account) {
+function verifyIdentity(email: string, target?: Account, hash?: string) {
   if (!email?.trim()) throw Error("未能确认登录邮箱，请重新登录。");
-  if (target?.email && target.email.toLowerCase() !== email.toLowerCase())
+  if (
+    (target?.profile.ownerHash && target.profile.ownerHash !== hash) ||
+    (target?.email && target.email.toLowerCase() !== email.toLowerCase())
+  )
     throw Error(
       "登录邮箱与原账号不一致。请重新选择原邮箱，或通过「＋」添加其他账号。",
     );
@@ -334,6 +339,7 @@ export class Account {
     }
   }
   async openNative(launchOnly = false) {
+    if (!launchOnly && this.failedOpen) return;
     if (
       !this.ready ||
       this.nativeOpening ||
@@ -400,7 +406,11 @@ export class Account {
   private turnError?: Packet;
   private checkedReset?: number;
   get canCompose() {
-    return this.ready && (!this.busy || !!(this.submitted && this.turn));
+    return (
+      this.ready &&
+      !this.failedOpen &&
+      (!this.busy || !!(this.submitted && this.turn))
+    );
   }
   get quota() {
     return this.usage.remaining;
@@ -410,6 +420,7 @@ export class Account {
   }
   get sendBlocked() {
     return (
+      !!this.failedOpen ||
       this.quotaBlocked ||
       this.quotaChecking ||
       this.modelUnavailable ||
@@ -463,6 +474,8 @@ export class Account {
   }
   cursor = "";
   loading = false;
+  private queuedRefresh = false;
+  failedOpen?: Entry;
   search = "";
   approval: Packet[] = [];
   deciding?: Packet;
@@ -478,6 +491,7 @@ export class Account {
   }
   restoreDraft(c: Conversation) {
     if (!this.ready || this.busy || !this.unlistedDrafts.includes(c)) return;
+    this.failedOpen = undefined;
     c.writable = c.attached = false;
     this.chat = c;
     this.error = "";
@@ -493,7 +507,10 @@ export class Account {
     { resolve: (v: Packet) => void; reject: (e: Error) => void }
   >();
   readonly trace: SessionTrace;
-  constructor(public profile: Profile) {
+  constructor(
+    public profile: Profile,
+    public persist?: () => void,
+  ) {
     this.trace = new SessionTrace(profile.key);
   }
   get key() {
@@ -584,6 +601,7 @@ export class Account {
     this.ready = false;
     this.busy = false;
     this.loading = false;
+    this.queuedRefresh = false;
     this.models = [];
     this.modelsLoading = false;
     this.modelsError = "";
@@ -639,6 +657,7 @@ export class Account {
         for (const c of new Set([this.chat, ...this.cache.values()]))
           c.attached = false;
         this.loading = this.modelsLoading = this.quotaChecking = false;
+        this.queuedRefresh = false;
         await invoke("disconnect", { key: this.key, epoch: old });
       }
       await listening;
@@ -671,14 +690,20 @@ export class Account {
         this.needsLogin = true;
         throw Error("此目录还没有可用的 ChatGPT 登录，请先登录。");
       }
+      const hash = await ownerHash(this.profile, account.email);
+      if (this.epoch !== epoch) return false;
       try {
-        verifyIdentity(account.email, this);
+        verifyIdentity(account.email, this, hash);
       } catch (error) {
         this.identityConflict = true;
         this.needsLogin = true;
         throw error;
       }
       this.email = account.email;
+      if (!this.profile.ownerHash) {
+        this.profile.ownerHash = hash;
+        this.persist?.();
+      }
       this.plan = account.planType;
       this.ready = true;
       this.status = "已连接";
@@ -736,6 +761,7 @@ export class Account {
     const wasBlocked = this.quotaBlocked;
     const epoch = this.epoch,
       revision = this.usage.revision;
+    this.usage.beginRead();
     this.quotaChecking = true;
     this.quotaError = "";
     changed();
@@ -743,11 +769,7 @@ export class Account {
       const r = await this.rpc("account/rateLimits/read");
       if (this.epoch !== epoch) return;
       const snapshot = r.rateLimitsByLimitId?.codex ?? r.rateLimits;
-      this.usage.update(
-        snapshot,
-        r.ordinaryUsageAllowed,
-        this.usage.revision === revision,
-      );
+      this.usage.finishRead(snapshot, r.ordinaryUsageAllowed, revision);
       this.lastQuotaSuccess = Date.now();
       if (!this.quotaBlocked) this.checkedReset = undefined;
       this.recovered =
@@ -766,11 +788,24 @@ export class Account {
     }
   }
   releaseIdle() {
-    for (const c of this.cache.values()) {
+    for (const [key, c] of this.cache) {
       if (c === this.chat) continue;
       // open() reloads history. Keep drafts, model choices and failure labels.
       if (c.messages.length) c.messages = [];
       c.diff = "";
+      if (
+        this.cache.size > 32 &&
+        !c.draft &&
+        !c.sendError &&
+        !c.failures.size &&
+        !c.model &&
+        !c.effort &&
+        !c.lastSend &&
+        !c.task?.started &&
+        !c.writable &&
+        !c.attached
+      )
+        this.cache.delete(key);
     }
   }
   private relatedTrace(
@@ -798,6 +833,8 @@ export class Account {
       trace = this.trace.current,
       chat = this.chat;
     if (!this.ready || this.restarting || this.loading) {
+      if (!more && this.ready && !this.restarting && this.loading)
+        this.queuedRefresh = true;
       this.trace.record("refresh_skipped", { threadId: chat.id }, trace);
       return;
     }
@@ -835,12 +872,18 @@ export class Account {
     } finally {
       if (epoch === this.epoch) {
         this.loading = false;
+        if (this.queuedRefresh) {
+          this.queuedRefresh = false;
+          void this.refresh();
+        }
         changed();
       }
     }
   }
   fresh(dir: string, transferDraft = false) {
     if (this.busy) return;
+    if (this.failedOpen && transferDraft) return;
+    this.failedOpen = undefined;
     const previous = this.chat;
     // Reselecting the project in the composer is not a New Chat action.
     if (transferDraft && previous.id && sameProject(previous.dir, dir)) return;
@@ -865,6 +908,8 @@ export class Account {
     if (this.busy || !this.ready || this.nativeOpening) return;
     this.trace.begin();
     this.trace.record("open", { beforeId: this.chat.id, threadId: e.id });
+    // Keep the target locked even if a disconnect invalidates this read's epoch.
+    this.failedOpen = { ...e };
     this.busy = true;
     this.doing = "读取会话";
     this.error = "";
@@ -933,6 +978,7 @@ export class Account {
         }
       }
       this.cache.set(e.id, c);
+      this.failedOpen = undefined;
       this.chat = c;
       this.trace.record("opened", {
         afterId: c.id,
@@ -944,8 +990,9 @@ export class Account {
         threadId: e.id,
         afterId: this.chat.id,
       });
-      if (epoch === this.epoch)
+      if (epoch === this.epoch) {
         this.error = "打开会话失败。" + explain(err).message;
+      }
     } finally {
       if (epoch === this.epoch) {
         this.busy = false;
@@ -1540,8 +1587,11 @@ export class BrowserLogin {
         home: profile.home,
       });
       if (this.cancelling) throw Error("已取消登录");
-      verifyIdentity(email, current);
+      const hash = await ownerHash(profile, email);
+      if (this.cancelling) throw Error("已取消登录");
+      verifyIdentity(email, current, hash);
       const account = current ?? new Account(profile);
+      account.profile.ownerHash = hash;
       account.email = email;
       if (!current) accounts.set(profile.key, account);
       if (!target) account.profile.name = label.trim();

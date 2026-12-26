@@ -1427,3 +1427,11 @@ header .nativeButton {
     transition: none;
   }
 }
+.targetWarning {
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 16px;
+  padding:10px 14px;background:var(--side);border:1px solid var(--warm);
+  border-radius:12px;font-size:13px;line-height:1.6;
+}
+.targetWarning div {min-width:0;flex:1 1 220px}
+.targetWarning strong {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--warm)}
+.targetWarning button {padding:6px 10px;background:var(--soft);color:var(--accent)}
