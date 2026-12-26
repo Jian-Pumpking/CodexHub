@@ -6,6 +6,7 @@ export type DraftRow = {
   dir: string;
   draft: string;
   submitted?: string;
+  submittedAt?: number;
   turnId?: string;
   boundary?: HistoryBoundary;
   returned?: boolean;
@@ -36,6 +37,8 @@ function decode(value: unknown): DraftRow | undefined {
   const row: DraftRow = { id: v.id, dir: v.dir, draft: v.draft };
   if (v.id && typeof v.submitted === "string" && v.submitted) {
     row.submitted = v.submitted;
+    if (Number.isSafeInteger(v.submittedAt) && v.submittedAt! > 0)
+      row.submittedAt = v.submittedAt;
     if (typeof v.turnId === "string" && v.turnId) row.turnId = v.turnId;
     const b = v.boundary;
     if (

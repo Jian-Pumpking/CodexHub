@@ -1981,7 +1981,9 @@ function mockLive(a, identity = "a@example.test") {
         },
       }),
       "windowsSandbox/readiness": { status: "ready" },
-      "turn/start": { turn: { id: "run-" + events.length, status: "completed" } },
+      "turn/start": {
+        turn: { id: "run-" + events.length, status: "completed" },
+      },
       "thread/list": { data: [] },
     }[p.method];
     a.receive({ id: p.id, result });
@@ -2966,4 +2968,133 @@ test("a sparse resume does not make a historical completion look like a new turn
   await a.send();
   assert.equal(a.turn, "current");
   assert.ok(a.busy);
+});
+
+const { overlaps, choosePair, ProjectLinks } =
+  await import("../src/projects.ts");
+
+test("split focus keeps the other pane and never attaches two editors to one account", () => {
+  assert.deepEqual(choosePair(["a", "b"], "b", "a"), ["a", "b"]);
+  assert.deepEqual(choosePair(["a", "b"], "a", "c"), ["c", "b"]);
+  assert.deepEqual(choosePair(["c", "b"], "b", "a"), ["c", "a"]);
+  assert.deepEqual(choosePair([], "b", "a"), []);
+});
+test("project bindings are optional and match a verified owner across Windows path aliases", () => {
+  const owner = "a".repeat(64),
+    other = "b".repeat(64);
+  const storage = fakeStorage(),
+    links = new ProjectLinks();
+  links.bind(storage, "D:/Team/Project/", owner);
+  links.bind(storage, "D:/Team/Project2", other);
+  const saved = new ProjectLinks();
+  saved.load(storage);
+  assert.equal(saved.get("d:\\team\\project"), owner);
+  assert.equal(saved.get("D:/team"), undefined);
+  assert.throws(() => saved.bind(storage, "D:/Team/Project", "account-name"));
+  saved.forget(storage, owner);
+  links.load(storage);
+  assert.equal(links.get("D:/Team/Project"), undefined);
+  assert.equal(links.get("D:/Team/Project2"), other);
+  assert.ok(overlaps("D:/Team/", "d:\\team\\project"));
+  assert.ok(overlaps("\\\\?\\UNC\\host\\Team\\project", "//host/team"));
+  assert.ok(!overlaps("D:/Team/Project", "D:/Team/Project2"));
+  assert.ok(!overlaps("D:/Team/Project", ""));
+});
+test("overlapping project writes require approval for both ordinary sends and explicit forks", async () => {
+  const first = account(),
+    second = account("b");
+  prepare(first, "first");
+  first.chat.writable = true;
+  first.turn = "running";
+  first.busy = true;
+  prepare(second, "second");
+  second.chat.dir = "D:/SRC/child";
+  second.chat.writable = true;
+  let prompts = 0,
+    packets = 0;
+  const orig = window.confirm;
+  try {
+    window.confirm = () => {
+      prompts++;
+      return false;
+    };
+    write = () => {
+      packets++;
+    };
+    await second.send();
+    await second.sendCopy("thread");
+    assert.equal(prompts, 2);
+    assert.equal(packets, 0);
+    assert.equal(second.chat.draft, "second");
+    assert.ok(!second.busy && first.busy);
+    second.chat.writable = false;
+    replyOn(second, () => ({ turn: { id: "bIndependent" } }));
+    await second.send();
+    assert.equal(prompts, 2);
+    assert.equal(second.turn, "bIndependent");
+    assert.equal(first.turn, "running");
+  } finally {
+    window.confirm = orig;
+  }
+});
+test("a writer starting during attachment is checked again before turn/start", async () => {
+  const first = account(),
+    second = account("b");
+  prepare(first);
+  first.chat.writable = true;
+  prepare(second, "held");
+  second.chat.writable = true;
+  second.chat.attached = false;
+  const orig = window.confirm;
+  try {
+    window.confirm = () => false;
+    const calls = replyOn(second, (p) => {
+      if (p.method === "windowsSandbox/readiness") return { status: "ready" };
+      first.turn = "new";
+      first.busy = true;
+      return setupThread("thread", { sandbox: { type: "workspaceWrite" } });
+    });
+    await second.send();
+    assert.deepEqual(
+      calls.map((p) => p.method),
+      ["windowsSandbox/readiness", "thread/resume"],
+    );
+    assert.equal(second.chat.draft, "held");
+    assert.match(second.chat.sendError, /并行写入/);
+    window.confirm = () => true;
+    replyOn(second, (p) =>
+      p.method === "turn/start"
+        ? { turn: { id: "new-b" } }
+        : p.method === "windowsSandbox/readiness"
+          ? { status: "ready" }
+          : setupThread("thread", { sandbox: { type: "workspaceWrite" } }),
+    );
+    await second.send();
+    assert.equal(second.turn, "new-b");
+  } finally {
+    window.confirm = orig;
+  }
+});
+
+test("server timing that predates the send disqualifies even a seemingly new repeated prompt", async () => {
+  const a = account();
+  const old = { id: "old", status: "completed", items: [] };
+  const next = {
+    id: "new",
+    status: "completed",
+    startedAt: Math.floor(Date.now() / 1000) - 60,
+    items: [{ type: "userMessage", content: [{ type: "text", text: "once" }] }],
+  };
+  await expireSubmission(
+    a,
+    {
+      id: "thread",
+      cwd: "D:/src",
+      status: { type: "idle" },
+      turns: [old, next],
+    },
+    [old],
+  );
+  await a.reviewSubmission();
+  assert.equal(a.chat.draft, "once");
 });

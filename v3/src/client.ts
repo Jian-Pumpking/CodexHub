@@ -12,7 +12,7 @@ import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes } from "./monitor.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
 import { ownerHash } from "./profiles.ts";
-import { normalize, sameProject } from "./projects.ts";
+import { normalize, sameProject, overlaps } from "./projects.ts";
 export { sameProject } from "./projects.ts";
 export type Profile = {
   ownerHash?: string;
@@ -170,6 +170,7 @@ function newMatchingTurn(
   turns: Packet[],
   before: HistoryBoundary | undefined,
   text: string,
+  submittedAt?: number,
 ) {
   if (
     !before ||
@@ -179,6 +180,13 @@ function newMatchingTurn(
     return;
   const last = turns.at(-1)!;
   if (!last?.id || turns.slice(0, -1).some((t) => t.id === last.id)) return;
+  if (submittedAt && Number.isSafeInteger(last.startedAt)) {
+    // Some versions report seconds, others milliseconds. Only compare at
+    // the precision actually provided by the server.
+    const began = last.startedAt;
+    if (began < (began < 1e12 ? Math.floor(submittedAt / 1000) : submittedAt))
+      return;
+  }
   const prompts = last.items?.filter(
     (item: Packet) => item.type === "userMessage",
   );
@@ -217,6 +225,7 @@ export class Conversation {
   pendingCheck?: {
     boundary?: HistoryBoundary;
     returned?: boolean;
+    submittedAt?: number;
     turnId?: string;
     request: number;
     checking: boolean;
@@ -664,6 +673,7 @@ export class Account {
                 text: this.submitted.text,
                 turnId: this.turn || undefined,
                 boundary: c.boundary,
+                submittedAt: this.submittedAt,
                 returned: false,
               }
             : undefined);
@@ -675,6 +685,7 @@ export class Account {
           submitted: pending?.text,
           turnId: pending?.turnId,
           boundary: pending?.boundary,
+          submittedAt: pending?.submittedAt,
           returned: pending?.returned,
         });
       }
@@ -723,6 +734,7 @@ export class Account {
             text: row.submitted,
             turnId: row.turnId,
             boundary: row.boundary,
+            submittedAt: row.submittedAt,
             returned: row.returned,
             checking: false,
             idle: false,
@@ -820,6 +832,7 @@ export class Account {
         this.chat.pendingCheck = {
           turnId: this.turn || undefined,
           boundary: this.chat.boundary,
+          submittedAt: this.submittedAt,
           returned: !this.chat.draft,
           request: -1,
           checking: false,
@@ -1313,7 +1326,12 @@ export class Account {
       const last = thread.turns.at(-1);
       const known = state.turnId
         ? thread.turns.find((t: Packet) => t.id === state.turnId)
-        : newMatchingTurn(thread.turns, state.boundary, state.text);
+        : newMatchingTurn(
+            thread.turns,
+            state.boundary,
+            state.text,
+            state.submittedAt,
+          );
       if (
         thread.status?.type === "active" ||
         thread.turns.some((t: Packet) => t.status === "inProgress") ||
@@ -1380,6 +1398,23 @@ export class Account {
   async reviewSubmission() {
     if (!this.approval.length && !this.turn) await this.checkSubmission(true);
   }
+  private writeAttempt = 0;
+  get otherWriters() {
+    if (!this.chat.writable || !this.chat.dir) return [];
+    return [...accounts.values()].filter(
+      (v) =>
+        v !== this &&
+        ((v.chat.writable &&
+          (v.turn ||
+            v.submitted ||
+            v.doing === "准备会话" ||
+            v.approval.length) &&
+          overlaps(this.chat.dir, v.chat.dir)) ||
+          [...v.cache.values()].some(
+            (c) => c.pendingCheck && overlaps(this.chat.dir, c.dir),
+          )),
+    );
+  }
   send() {
     return this.submit(false);
   }
@@ -1432,6 +1467,30 @@ export class Account {
       )
         return;
     }
+    const acknowledged = new Map<Account, number>();
+    const checkWriters = () => {
+      const others = this.otherWriters.filter(
+        (v) => acknowledged.get(v) !== v.writeAttempt,
+      );
+      if (!others.length) return true;
+      const names = others.map((v) => v.profile.name).join("、");
+      if (
+        typeof window.confirm !== "function" ||
+        !window.confirm(
+          names +
+            " 在相同目录或其上下级目录中有可写或待核对任务。并行写入可能覆盖文件。\n\n" +
+            c.dir +
+            "\n\n仍允许 " +
+            this.profile.name +
+            " 本次写入？取消可保留草稿并切换为只读。",
+        )
+      )
+        return false;
+      for (const other of others) acknowledged.set(other, other.writeAttempt);
+      return true;
+    };
+    if (!checkWriters()) return;
+    if (c.writable) this.writeAttempt++;
     const epoch = this.epoch;
     this.busy = true;
     this.doing = "准备会话";
@@ -1565,6 +1624,8 @@ export class Account {
         );
       if (!c.id || (!copy && original && c.id !== original))
         throw Error("续聊目标变化，未发送。请重新打开原会话。");
+      // Another account can begin writing while the server attaches.
+      if (!checkWriters()) throw Error("已取消并行写入，草稿已保留。");
       c.lastSend = { method, original, target: c.id, at, seen };
       this.doing = "正在发送";
       this.submittedAt = Date.now();
@@ -1607,6 +1668,7 @@ export class Account {
       ) {
         c.pendingCheck = {
           boundary: c.boundary,
+          submittedAt: this.submittedAt,
           request: e instanceof ReplyTimeout ? e.request : -1,
           checking: false,
           idle: false,

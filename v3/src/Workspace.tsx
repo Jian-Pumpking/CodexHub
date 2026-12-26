@@ -1,0 +1,940 @@
+import {
+  memo,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  useLayoutEffect,
+} from "react";
+import {
+  ArrowUp,
+  ArrowDown,
+  Square,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Plus,
+  ShieldCheck,
+  Cpu,
+  GitFork,
+  AppWindow,
+  Copy,
+  X,
+  FileDiff,
+  PanelsTopLeft,
+  Bug,
+  ListChecks,
+  PanelLeft,
+  Check,
+  LoaderCircle,
+  Pin,
+} from "lucide-react";
+import {
+  Account,
+  accounts,
+  base,
+  changed,
+  title,
+  type Message,
+} from "./client";
+import { QuotaNotice, type Limits } from "./AccountCenter";
+import { Metrics, TaskPanel, status } from "./MonitorPanel";
+
+export const colors = ["#6854db", "#148673", "#c16536", "#456fbb", "#bb578f"];
+export const letter = (a: Account) =>
+  String.fromCharCode(65 + [...accounts.keys()].indexOf(a.key));
+export function Logo() {
+  return (
+    <svg width="42" height="42" viewBox="0 0 42 42" fill="none">
+      <rect width="42" height="42" rx="13" fill="#6751dc" />
+      <path d="M22 8 9 15v13l7 4V19l13-7z" fill="white" />
+      <path d="M20 34l13-7V14l-7-4v13l-13 7z" fill="#c6beff" />
+    </svg>
+  );
+}
+const ReplyMarkdown = lazy(() =>
+  import("./ReplyMarkdown").catch(() => ({
+    default: ({ text }: { text: string }) => <>{text}</>,
+  })),
+);
+const Bubble = memo(function Bubble(
+  m: Message & { restore: (text: string) => void; disabled: boolean },
+) {
+  const [copied, set] = useState(false);
+  return (
+    <article className={m.role}>
+      {m.role === "assistant" && (
+        <b>
+          <Logo />
+          Codex
+        </b>
+      )}
+      <section className={m.streaming ? "streaming" : undefined}>
+        {m.role === "assistant" && !m.streaming ? (
+          <Suspense fallback={m.text}>
+            <ReplyMarkdown text={m.text} />
+          </Suspense>
+        ) : (
+          m.text
+        )}
+      </section>
+      {m.failure && (
+        <div className="failure" role="status">
+          <span>{m.failure}</span>
+          <button disabled={m.disabled} onClick={() => m.restore(m.text)}>
+            重新编辑
+          </button>
+        </div>
+      )}
+      <button
+        title="复制消息"
+        onClick={async () => {
+          await navigator.clipboard.writeText(m.text);
+          set(true);
+          setTimeout(() => set(false), 1600);
+        }}
+      >
+        {copied ? <Check /> : <Copy />}
+      </button>
+    </article>
+  );
+});
+
+const effortNames: Record<string, string> = {
+  none: "无",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+  ultra: "超高",
+  persistent: "持续",
+};
+const effortName = (level: string) =>
+  Object.hasOwn(effortNames, level) ? effortNames[level] : level;
+function ModelPicker({ account: a }: { account: Account }) {
+  const c = a.chat,
+    model = a.activeModel,
+    defaultModel = a.models.find((m) => m.isDefault);
+  const implicit = c.id
+    ? c.savedModel
+      ? "沿用 · " + c.savedModel
+      : "沿用会话"
+    : "默认模型";
+  const disabled = a.busy || a.modelsLoading;
+  const stale = c.model && !model;
+  return (
+    <>
+      <label
+        className="models"
+        title={
+          c.model ||
+          (c.id
+            ? implicit
+            : "跟随 Codex 配置" +
+              (defaultModel ? " · 推荐 " + defaultModel.label : ""))
+        }
+      >
+        <Cpu />
+        <select
+          aria-label="选择模型"
+          value={c.model}
+          disabled={disabled}
+          onChange={(e) => a.selectModel(e.target.value)}
+        >
+          <option value="">{a.modelsLoading ? "加载模型…" : implicit}</option>
+          {stale && (
+            <option value={c.model} disabled>
+              {c.model}（不可用）
+            </option>
+          )}
+          {a.models.map((m) => (
+            <option value={m.id} key={m.id}>
+              {m.label}
+              {m.isDefault ? " · 推荐" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      {model && model.efforts.length > 0 && (
+        <label className="effort" title="推理强度">
+          <select
+            aria-label="推理强度"
+            disabled={disabled}
+            value={c.effort}
+            onChange={(e) => a.selectEffort(e.target.value)}
+          >
+            {!c.model || !model.recommended ? (
+              <option value="">
+                {c.savedEffort
+                  ? "沿用 · " + effortName(c.savedEffort)
+                  : "默认强度"}
+              </option>
+            ) : null}
+            {c.effort && !model.efforts.includes(c.effort) && (
+              <option disabled value={c.effort}>
+                不可用
+              </option>
+            )}
+            {model.efforts.map((e) => (
+              <option value={e} key={e}>
+                {effortName(e)}
+                {e === model.recommended ? " · 默认" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </>
+  );
+}
+
+export function Workspace({
+  account: a,
+  all,
+  active,
+  split,
+  blocked,
+  panel,
+  show,
+  enter,
+  switchPane,
+  dialog,
+  choose,
+  limits,
+  activate,
+  bindName,
+  warning,
+  clearWarning,
+  inputMap,
+}: {
+  account: Account;
+  all: Account[];
+  active: boolean;
+  split: boolean;
+  blocked: boolean;
+  panel: boolean;
+  show: (value: boolean) => void;
+  enter: (v: Account) => void;
+  switchPane: (v: Account) => void;
+  dialog: (name: string) => void;
+  choose: () => void;
+  limits: Limits;
+  activate: () => void;
+  bindName: string;
+  warning: string;
+  clearWarning: () => void;
+  inputMap: Map<Account, HTMLTextAreaElement>;
+}) {
+  const c = a.chat,
+    approval = a.approval[0];
+  const overview = () => dialog("账号管理");
+  const writers = a.otherWriters;
+  const [jump, setJump] = useState(false);
+  const [pages, setPages] = useState({ chat: c, count: 60 });
+  const start = Math.max(
+    0,
+    c.messages.length - (pages.chat === c ? pages.count : 60),
+  );
+  const scrollAnchor = useRef<number | null>(null);
+  const log = useRef<HTMLDivElement>(null),
+    input = useRef<HTMLTextAreaElement>(null);
+  const restore = useCallback(
+    (text: string) => {
+      if (a.busy || a.failedOpen || c.pendingCheck || a.chat !== c) return;
+      if (
+        c.draft &&
+        c.draft !== text &&
+        !confirm("用这条提问替换输入框中的草稿？")
+      )
+        return;
+      c.draft = text;
+      changed();
+      input.current?.focus();
+    },
+    [a, c],
+  );
+  const registerInput = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      input.current = node;
+      if (node) inputMap.set(a, node);
+      else inputMap.delete(a);
+    },
+    [inputMap, a],
+  );
+  useLayoutEffect(() => {
+    if (scrollAnchor.current !== null && log.current)
+      log.current.scrollTop = log.current.scrollHeight - scrollAnchor.current;
+    scrollAnchor.current = null;
+  }, [pages]);
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+    setJump(false);
+  }, [a, c, c.messages]);
+  useEffect(() => {
+    if (!jump && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [c.messages.length, c.messages.at(-1)?.text]);
+  useLayoutEffect(() => {
+    const el = log.current;
+    if (jump || !el) return;
+    // Expanding a plan or receiving an approval changes the reading area
+    // without necessarily adding a message. Follow only when at the end.
+    const resize = new ResizeObserver(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    resize.observe(el);
+    return () => resize.disconnect();
+  }, [jump]);
+  useEffect(() => {
+    if (input.current) {
+      input.current.style.height = "auto";
+      input.current.style.height = input.current.scrollHeight + "px";
+    }
+  }, [c, c.draft, a.ready]);
+  return (
+    <div
+      className={
+        "workspace " +
+        (all.indexOf(a) % 2 ? "toneGreen" : "toneIndigo") +
+        (active ? " focused" : "")
+      }
+      inert={blocked}
+      role="region"
+      aria-label={a.profile.name + "工作区"}
+      onPointerDownCapture={activate}
+      onFocusCapture={activate}
+    >
+      {split && (
+        <div className="paneBar">
+          <button
+            className="paneHistory"
+            title={"查看" + a.profile.name + "的项目与历史"}
+            onClick={() => show(!active || !panel)}
+          >
+            <PanelLeft />
+          </button>
+          <span className="paneBadge">{letter(a)}</span>
+          <select
+            aria-label="此栏账号"
+            value={a.key}
+            onChange={(e) => switchPane(accounts.get(e.target.value)!)}
+          >
+            {all.map((v) => (
+              <option key={v.key} value={v.key}>
+                {v.profile.name}
+              </option>
+            ))}
+          </select>
+          <i
+            className={
+              a.approval.length || a.quotaBlocked
+                ? "warn"
+                : a.busy
+                  ? "busy"
+                  : a.ready
+                    ? "online"
+                    : ""
+            }
+          />
+          <small>{status(a)}</small>
+          <div className="grow" />
+          {a.ready && a.quota !== undefined && (
+            <button
+              className="paneQuota"
+              title="账号管理与额度"
+              onClick={overview}
+            >
+              {a.usage.partial ? "上次 " : ""}
+              {a.quota}%
+            </button>
+          )}
+          <button
+            title="在此栏新建会话"
+            disabled={!a.ready || a.busy}
+            onClick={() => {
+              a.fresh(c.dir);
+              input.current?.focus();
+            }}
+          >
+            <Plus />
+          </button>
+        </div>
+      )}
+      <header>
+        {!split && (
+          <button title="侧栏" onClick={() => show(!panel)}>
+            <PanelLeft />
+          </button>
+        )}
+        <span title={c.dir}>{base(c.dir) || "Codex Hub"}</span>
+        <ChevronRight />
+        <strong>{c.name}</strong>
+        <div className="grow" />
+        {c.dir && a.ready && (
+          <button
+            className={"bindAccount" + (bindName ? " bound" : "")}
+            aria-label="项目账号"
+            title={bindName ? "项目首选账号 · " + bindName : "设置项目首选账号"}
+            onClick={() => dialog("项目账号")}
+          >
+            <Pin />
+            {!split && !!bindName && <span>{bindName}</span>}
+          </button>
+        )}
+        {c.diff && (
+          <button
+            title="查看本轮改动"
+            className="diffButton"
+            onClick={() => dialog("本轮改动")}
+          >
+            <FileDiff />
+            <span>查看改动</span>
+          </button>
+        )}
+        <button
+          className="nativeButton"
+          disabled={
+            !a.ready ||
+            !!a.failedOpen ||
+            !!c.pendingCheck ||
+            a.nativeOpening ||
+            a.nativeAction ||
+            (a.busy && !a.turn)
+          }
+          title={
+            !a.ready
+              ? "请先连接账号"
+              : a.busy
+                ? "任务进行中，仅打开原生窗口"
+                : "使用当前账号打开原生 Codex 窗口，可在其中使用 Dot"
+          }
+          onClick={() => void a.openNative()}
+        >
+          {a.nativeOpening ? <LoaderCircle className="spin" /> : <AppWindow />}{" "}
+          <span>原生窗口</span>
+        </button>
+        {!split && !panel && (
+          <button onClick={overview}>
+            <i className={a.ready ? "online" : ""} />
+            <span>
+              {a.profile.name} · {status(a)}
+            </span>
+          </button>
+        )}
+      </header>
+      {a.nativeThread !== null &&
+        (!a.nativeThread || c.id === a.nativeThread) && (
+          <div className="notice" role="status">
+            <span>
+              已请求打开原生窗口，请核对账号。
+              {a.nativeThread
+                ? "请勿在两边同时发送，返回后可刷新会话。"
+                : "如需使用 Dot，请在原生窗口操作。"}
+            </span>
+            {a.nativeThread && (
+              <button disabled={a.busy} onClick={() => void a.reloadCurrent()}>
+                刷新会话
+              </button>
+            )}
+            <button
+              aria-label="关闭原生窗口提示"
+              onClick={() => {
+                a.nativeThread = null;
+                changed();
+              }}
+            >
+              <X />
+            </button>
+          </div>
+        )}
+      {warning && (
+        <div className="targetWarning" role="alert">
+          <div>{warning}</div>
+          <button
+            onClick={() => {
+              clearWarning();
+            }}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+      {c.pendingCheck && a.ready && !a.failedOpen && (
+        <div className="targetWarning" role="alert">
+          <div>
+            <strong>
+              任务状态待确认 · {c.id.slice(-6)}
+              {c.pendingCheck.turnId
+                ? " / " + c.pendingCheck.turnId.slice(-6)
+                : ""}
+            </strong>
+            <span>{c.pendingCheck.note}</span>
+          </div>
+          <button
+            disabled={c.pendingCheck.checking}
+            onClick={() => void a.checkSubmission()}
+          >
+            核对状态
+          </button>
+          {c.pendingCheck.idle && (
+            <button
+              disabled={!!a.approval.length}
+              onClick={() => {
+                if (
+                  confirm(
+                    "将重新核对原任务。已完成的提问不会再次填入输入框，其他草稿会保留。",
+                  )
+                )
+                  void a.reviewSubmission();
+              }}
+            >
+              查看历史并解除暂停
+            </button>
+          )}
+        </div>
+      )}
+      {a.failedOpen && a.ready && !a.busy && (
+        <div className="targetWarning" role="alert">
+          <div>
+            <strong>
+              未打开「{title(a.failedOpen)}」 · {a.failedOpen.id.slice(-6)}
+            </strong>
+            <span>
+              {a.error.startsWith("打开会话失败。")
+                ? a.error.slice(7)
+                : "下方仍是之前的会话。"}{" "}
+              已暂停发送。
+            </span>
+          </div>
+          <button
+            disabled={a.busy || a.nativeOpening}
+            onClick={() => void a.open(a.failedOpen!)}
+          >
+            重新打开
+          </button>
+          <button
+            disabled={a.busy}
+            onClick={() => a.fresh(a.failedOpen!.cwd || "")}
+          >
+            新建会话
+          </button>
+        </div>
+      )}
+      {!(a.ready && a.failedOpen && a.error.startsWith("打开会话失败。")) &&
+        (a.error || c.sendError) && (
+          <div className="error">
+            {a.error || c.sendError}
+            {!a.ready && !a.busy && (
+              <button onClick={() => void enter(a)}>
+                {a.needsLogin ? "登录账号" : "重新连接"}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                if (a.error) a.error = "";
+                else c.sendError = "";
+                changed();
+              }}
+            >
+              <X />
+            </button>
+          </div>
+        )}
+      <div
+        className="log"
+        ref={log}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          setJump(el.scrollHeight - el.scrollTop - el.clientHeight > 90);
+        }}
+      >
+        {!c.messages.length ? (
+          <div className="welcome">
+            <Logo />
+            <h1>{a.ready ? "今天想完成什么？" : "欢迎使用 Codex Hub"}</h1>
+            <p>
+              {a.ready
+                ? c.dir || "选择工作目录，开始新的编码会话"
+                : "选择一个账号连接，或添加新的 ChatGPT 账号。"}
+            </p>
+            {!a.ready ? (
+              <div className="cards">
+                {(split ? [a] : all).map((v) => (
+                  <div className="card" key={v.key}>
+                    <b
+                      style={{
+                        background: colors[all.indexOf(v) % colors.length],
+                      }}
+                    >
+                      {letter(v)}
+                    </b>
+                    <span>
+                      <strong>{v.profile.name}</strong>
+                      <small title={v.profile.home}>
+                        {v.email ||
+                          (v.needsLogin ? "请先登录" : v.profile.home)}
+                      </small>
+                    </span>
+                    <button
+                      disabled={v.busy && !v.ready}
+                      onClick={() => {
+                        void enter(v);
+                      }}
+                    >
+                      {v.ready
+                        ? "进入"
+                        : v.busy
+                          ? "连接中"
+                          : v.needsLogin
+                            ? "登录"
+                            : "连接 / 登录"}
+                    </button>
+                  </div>
+                ))}
+                <button onClick={() => dialog("添加账号")}>
+                  <Plus />
+                  添加账号
+                </button>
+              </div>
+            ) : (
+              <div className="suggest">
+                {[
+                  [
+                    PanelsTopLeft,
+                    "了解项目",
+                    "阅读这个项目，梳理核心模块和启动流程。",
+                  ],
+                  [Bug, "排查问题", "检查当前项目，定位可能导致异常的代码。"],
+                  [ListChecks, "制定计划", "请先分析需求，给出分步实现计划："],
+                ].map(([Icon, label, text]) => {
+                  const Glyph = Icon as typeof Bug;
+                  return (
+                    <button
+                      key={String(label)}
+                      disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
+                      onClick={() => {
+                        c.draft += String(text);
+                        changed();
+                        input.current?.focus();
+                      }}
+                    >
+                      <Glyph />
+                      {String(label)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="messages">
+            {start > 0 && (
+              <button
+                className="earlier"
+                onClick={() => {
+                  if (log.current)
+                    scrollAnchor.current =
+                      log.current.scrollHeight - log.current.scrollTop;
+                  setPages({
+                    chat: c,
+                    count: c.messages.length - start + 60,
+                  });
+                }}
+              >
+                显示更早的消息（还有 {start} 条）
+              </button>
+            )}
+            {c.messages.slice(start).map((m, i) => (
+              <Bubble
+                key={a.key + "-" + c.id + "-" + (i + start)}
+                {...m}
+                restore={restore}
+                disabled={!!m.failure && a.busy}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+      {!a.ready &&
+        !a.busy &&
+        !a.error &&
+        !c.sendError &&
+        c.messages.length > 0 && (
+          <footer className="reconnect">
+            <span>
+              当前账号已断开{c.draft ? "，草稿已保留在本次窗口中" : ""}
+            </span>
+            <button className="primary" onClick={() => void enter(a)}>
+              {a.needsLogin ? "登录账号" : "重新连接"}
+            </button>
+          </footer>
+        )}
+      {a.ready && (
+        <footer>
+          {jump && (
+            <button
+              className="down"
+              onClick={() => {
+                if (log.current)
+                  log.current.scrollTop = log.current.scrollHeight;
+              }}
+            >
+              <ArrowDown />
+            </button>
+          )}
+          <QuotaNotice account={a} limits={limits} enter={enter} />
+          {a.draftError && (
+            <div className="draftError" role="alert">
+              {a.draftError}
+              <button
+                onClick={() => {
+                  a.saveDrafts();
+                  changed();
+                }}
+              >
+                重试保存
+              </button>
+            </div>
+          )}
+          {a.usage.partial && (
+            <div className="draftError">
+              部分额度沿用上次记录
+              <button
+                disabled={a.quotaChecking}
+                onClick={() => void a.refreshQuota()}
+              >
+                刷新额度
+              </button>
+            </div>
+          )}
+          {a.quotaError && (
+            <div className="quotaAlert" role="status">
+              <span>{a.quotaError}</span>
+              {!a.quotaBlocked && (
+                <button
+                  disabled={a.quotaChecking}
+                  onClick={() => a.refreshQuota()}
+                >
+                  {a.quotaChecking ? "查询中" : "刷新额度"}
+                </button>
+              )}
+            </div>
+          )}
+          {!a.busy && writers.length > 0 && (
+            <div className="writeWarning" role="status">
+              <ShieldCheck />
+              <span>
+                {writers.map((v) => v.profile.name).join("、")}{" "}
+                有任务涉及此目录，请避免同时修改同一文件。
+              </span>
+              <button
+                onClick={() => {
+                  c.writable = false;
+                  c.attached = false;
+                  changed();
+                }}
+              >
+                改为只读
+              </button>
+            </div>
+          )}
+          {approval && (
+            <div className="approval">
+              <strong title={a.email}>
+                {approval.method.includes("fileChange")
+                  ? "请求修改文件"
+                  : "请求执行命令"}
+                {" · " + a.profile.name}
+                {a.approval.length > 1 && "（共 " + a.approval.length + " 项）"}
+              </strong>
+              <pre>
+                {[
+                  approval.params.cwd,
+                  approval.params.command,
+                  approval.params.reason,
+                  approval.params.grantRoot,
+                ]
+                  .filter(Boolean)
+                  .join("\n") || "请核对当前任务"}
+              </pre>
+              {a.approvalError && (
+                <div role="alert" className="error">
+                  {a.approvalError}
+                </div>
+              )}
+              <button
+                disabled={!!a.deciding}
+                onClick={(e) => {
+                  if (e.detail <= 1) void a.decide(false, approval);
+                }}
+              >
+                拒绝
+              </button>
+              <button
+                className="primary"
+                disabled={!!a.deciding}
+                onClick={(e) => {
+                  if (e.detail <= 1) void a.decide(true, approval);
+                }}
+              >
+                允许本次
+              </button>
+            </div>
+          )}
+          <TaskPanel account={a} key={a.key + ":" + c.id + ":" + c.task?.id} />
+          {!a.modelsLoading && (a.modelsError || a.modelUnavailable) && (
+            <div role="status" className="quotaAlert">
+              <span>
+                {a.modelUnavailable
+                  ? "所选模型或推理强度已不可用，请重新选择。"
+                  : a.modelsError + " 仍可使用默认配置。"}
+              </span>
+              <button disabled={a.busy} onClick={() => void a.refreshModels()}>
+                刷新模型
+              </button>
+            </div>
+          )}
+          <div className="composer">
+            <textarea
+              ref={registerInput}
+              aria-label={a.profile.name + "提问"}
+              value={c.draft}
+              readOnly={!a.canCompose}
+              placeholder={
+                a.turn
+                  ? "可以先写下一条提问，任务结束后手动发送…"
+                  : "描述任务，或提出问题…"
+              }
+              onChange={(e) => {
+                c.draft = e.target.value;
+                changed();
+              }}
+              onKeyDown={(e) => {
+                if (
+                  !a.busy &&
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.keyCode !== 229
+                ) {
+                  e.preventDefault();
+                  if (a.sendBlocked) return;
+                  if (c.dir) void a.send();
+                  else void choose();
+                }
+              }}
+            />
+            <div className="tools composerTools">
+              <button
+                className="chooseDir"
+                disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
+                title={c.dir}
+                onClick={choose}
+              >
+                <FolderOpen />
+                <span>{base(c.dir) || "选择项目"}</span>
+                <ChevronDown />
+              </button>
+              <label
+                className="permissions"
+                title="项目可写允许 Codex 修改项目文件，仍需按提示审批"
+              >
+                <ShieldCheck />
+                <select
+                  aria-label="项目权限"
+                  disabled={a.busy}
+                  value={c.writable ? "write" : "read"}
+                  onChange={(e) => {
+                    c.writable = e.target.value === "write";
+                    c.attached = false;
+                    changed();
+                  }}
+                >
+                  <option value="read">只读</option>
+                  <option value="write">项目可写</option>
+                </select>
+              </label>
+              <ModelPicker account={a} />
+              <div className="grow" />
+              {a.busy ? (
+                <button
+                  className="primary"
+                  disabled={!a.turn}
+                  title="停止"
+                  onClick={() => a.stop()}
+                >
+                  <Square />
+                </button>
+              ) : (
+                <button
+                  className="primary"
+                  disabled={!c.draft.trim() || a.sendBlocked}
+                  title={
+                    a.quotaBlocked
+                      ? "额度已用完"
+                      : a.quotaChecking
+                        ? "正在确认额度"
+                        : a.modelUnavailable
+                          ? "请重新选择模型"
+                          : "发送"
+                  }
+                  onClick={() => (c.dir ? a.send() : choose())}
+                >
+                  <ArrowUp />
+                </button>
+              )}
+            </div>
+          </div>
+          <Metrics
+            task={a.busy && !a.turn ? undefined : c.task}
+            open={() => dialog("会话用量")}
+          />
+          <div className="sendHint">
+            {c.id && (
+              <button
+                title="核对会话 ID、来源和最近一次发送目标"
+                onClick={() => dialog("会话详情")}
+              >
+                {a.busy ? "会话详情" : "继续原会话"} · {c.id.slice(-6)}
+              </button>
+            )}
+            {c.id && !a.busy && (
+              <button
+                disabled={!c.draft.trim() || a.sendBlocked}
+                title="仅本次在副本中发送，会新增一条记录"
+                onClick={() => {
+                  const id = c.id;
+                  if (
+                    confirm(
+                      "将创建一条新的会话记录，并把本次提问发送到副本。确定创建？",
+                    )
+                  )
+                    void a.sendCopy(id);
+                }}
+              >
+                <GitFork />
+                另建副本并发送
+              </button>
+            )}
+            <span>
+              {a.profile.saveDrafts && !a.draftError && (
+                <>
+                  {a.draftCopies.length
+                    ? "有其他草稿 · 见账号管理"
+                    : "本机自动保存"}{" "}
+                  ·{" "}
+                </>
+              )}
+              {a.turn
+                ? "当前任务进行中 · 草稿不会自动发送"
+                : "Enter 发送 · Shift + Enter 换行"}
+            </span>
+          </div>
+        </footer>
+      )}
+    </div>
+  );
+}

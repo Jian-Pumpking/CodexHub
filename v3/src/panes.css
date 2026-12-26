@@ -1,0 +1,359 @@
+.workspaces {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  grid-area: 2/2;
+}
+.paired .workspaces {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.workspace.toneIndigo {
+  --accent: var(--indigo);
+  --solid: #6850ce;
+}
+.workspace.toneGreen {
+  --accent: var(--jade);
+  --solid: #117565;
+}
+.workspace {
+  --soft: color-mix(in srgb, var(--accent) 10%, var(--bg));
+  min-height: 0;
+  container-type: inline-size;
+}
+.paired .workspace + .workspace {
+  border-left: 1px solid var(--line);
+}
+.brandBar .splitSwitch[aria-pressed="true"],
+.workspace .bindAccount.bound {
+  color: var(--accent);
+  background: var(--soft);
+}
+.workspace .bindAccount {
+  max-width: 19%;
+}
+.workspace .bindAccount span {
+  max-width: 95px;
+}
+.paneBar,
+.writeWarning,
+.paneBar .paneQuota {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.paneBar {
+  padding: 8px 14px;
+  height: 50px;
+  flex-shrink: 0;
+  background: var(--side);
+  border-top: 3px solid transparent;
+  border-bottom: 1px solid var(--line);
+}
+.focused .paneBar {
+  background: var(--soft);
+  border-top-color: var(--accent);
+}
+.paneBar button,
+.paneBar select {
+  padding: 5px;
+  border-radius: 7px;
+}
+.paneBar button:hover,
+.paneBar select:hover {
+  background: var(--bg);
+}
+.paneBar select {
+  font-size: 14px;
+  min-width: 72px;
+  max-width: 38%;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-weight: 600;
+}
+.paneBar select option {
+  background: var(--bg);
+}
+.paneBadge {
+  background: var(--solid);
+  color: white;
+  border-radius: 8px;
+  flex: none;
+  width: 25px;
+  height: 25px;
+  display: grid;
+  place-items: center;
+  font-weight: 650;
+}
+.paneBar .paneQuota {
+  font-size: 12px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.paneBar small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.paneBar small,
+.paneBar .paneQuota {
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paired .workspace header {
+  height: 43px;
+  padding-inline: 16px;
+  gap: 7px;
+}
+.paired .workspace header > span {
+  max-width: 26%;
+}
+.paired .workspace header .diffButton span {
+  display: none;
+}
+.paired .workspace > footer {
+  width: 95%;
+  max-width: 820px;
+}
+.paired .workspace .welcome {
+  padding: 18px 10px;
+  text-align: center;
+}
+.paired .welcome h1 {
+  font-size: 23px;
+  margin-top: 14px;
+}
+.paired .welcome p {
+  margin-bottom: 18px;
+}
+.paired .welcome .suggest {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.paired .workspace .suggest button {
+  font-size: 12px;
+  padding: 8px;
+}
+.paired .log {
+  scrollbar-gutter: stable;
+}
+.paired .metrics {
+  gap: 8px;
+}
+.paired .sendHint {
+  gap: 5px;
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+.writeWarning {
+  color: var(--warm);
+  font-size: 12px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warm) 8%, var(--bg));
+}
+.writeWarning span {
+  flex: 1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.writeWarning button {
+  color: var(--accent);
+  font-size: 12px;
+  flex: none;
+}
+.projectForm {
+  padding: 22px 4px 4px;
+}
+.projectForm label {
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.projectForm select {
+  flex: 1;
+  border: 1px solid var(--line);
+  padding: 9px;
+  border-radius: 9px;
+  background: var(--bg);
+}
+.projectForm .tools {
+  justify-content: flex-end;
+  gap: 8px;
+}
+.projectForm p {
+  margin: 8px 0 18px;
+}
+.drawerCover {
+  display: none;
+}
+@container (max-width:660px) {
+  .workspace .composerTools {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr) auto 36px;
+    grid-template-areas: "dir permission effort send" "model model effort send";
+    gap: 4px 6px;
+  }
+  .workspace .composerTools .grow,
+  .workspace .composerTools .chooseDir svg:last-child {
+    display: none;
+  }
+  .workspace .composerTools .chooseDir {
+    grid-area: dir;
+    max-width: 100%;
+    padding: 4px;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+  .workspace .composerTools label {
+    padding: 4px;
+    max-width: none;
+    font-size: 12px;
+  }
+  .workspace .composerTools .permissions {
+    grid-area: permission;
+  }
+  .workspace .composerTools .permissions svg {
+    display: inline;
+  }
+  .workspace .composerTools .models {
+    grid-area: model;
+  }
+  .workspace .composerTools .effort {
+    grid-area: effort;
+    align-self: end;
+    max-width: 96px;
+  }
+  .workspace .composerTools .primary {
+    grid-area: send;
+    max-width: none;
+    align-self: end;
+    justify-content: center;
+  }
+  .workspace .composerTools select {
+    width: 100%;
+  }
+  .workspace .composer {
+    padding: 8px;
+  }
+  .workspace textarea {
+    font-size: 14px;
+  }
+  .workspace .sendHint {
+    gap: 6px;
+  }
+  .workspace .sendHint:has(button) > span {
+    display: none;
+  }
+  .workspace .metrics {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    font-size: 11px;
+    padding-inline: 4px;
+  }
+  .workspace .metrics span {
+    font-size: 11px;
+  }
+  .workspace .targetWarning {
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .workspace .targetWarning > div {
+    flex-basis: 100%;
+  }
+  .workspace .quotaNotice {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .workspace .messages {
+    width: 95%;
+  }
+  .workspace .welcome .card {
+    padding-inline: 10px;
+  }
+  .workspace .approval {
+    flex-wrap: wrap;
+  }
+}
+@container (max-width:480px) {
+  .workspace .paneBar {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .workspace header .nativeButton span,
+  .workspace header .bindAccount span {
+    display: none;
+  }
+  .workspace .composerTools .permissions svg {
+    display: none;
+  }
+  .workspace .composerTools .effort {
+    max-width: 82px;
+  }
+  .workspace .metrics svg {
+    display: none;
+  }
+  .workspace .welcome > svg {
+    width: 40px;
+    height: 40px;
+  }
+  .workspace .welcome .suggest svg {
+    display: none;
+  }
+}
+@media (max-width: 1139px) {
+  .paired:has(aside) {
+    grid-template-columns: 0 minmax(0, 1fr);
+  }
+  .paired aside {
+    position: absolute;
+    top: 54px;
+    bottom: 0;
+    left: 0;
+    z-index: 5;
+    background: var(--side);
+    width: 292px;
+    box-shadow: 8px 0 28px #1113;
+  }
+  .paired .drawerCover {
+    display: block;
+    position: absolute;
+    inset: 54px 0 0;
+    z-index: 4;
+    background: #1114;
+    border-radius: 0;
+  }
+  .brandBar {
+    gap: 6px;
+    padding-inline: 10px;
+  }
+  .brandBar button {
+    padding-inline: 6px;
+  }
+}
+@media (max-height: 740px) {
+  .paired .paneBar {
+    height: 40px;
+  }
+  .paired .workspace header {
+    height: 36px;
+  }
+  .paired .welcome h1 {
+    font-size: 20px;
+  }
+  .paired .workspace footer {
+    max-height: 65vh;
+  }
+  .paired .welcome .suggest button {
+    padding: 5px;
+  }
+}
+
+main.paired .shade {
+  z-index: 8;
+}
