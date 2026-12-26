@@ -1,5 +1,6 @@
 import { useState, useEffect, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { preference } from "./profiles";
 import { AppWindow, Plus, RefreshCw, Search, Settings2, X } from "lucide-react";
 import {
   type Account,
@@ -351,7 +352,11 @@ export function AccountCenter({
             disabled={!valid}
             onClick={() => {
               const next = { warning: +warning, critical: +critical };
-              localStorage.hubLimits = JSON.stringify(next);
+              try {
+                localStorage.hubLimits = JSON.stringify(next);
+              } catch {
+                alert("本机存储不可用，阈值仅在本次窗口生效。");
+              }
               setLimits(next);
               toggle(false);
             }}
@@ -448,6 +453,29 @@ export function AccountCenter({
           </button>
         </p>
       )}
+      <button
+        className="localDraftOption"
+        onClick={async () => {
+          try {
+            const enable = preference("hubNotify") !== "yes";
+            if (
+              enable &&
+              (typeof Notification === "undefined" ||
+                (await Notification.requestPermission()) !== "granted")
+            ) {
+              alert("系统未允许通知，仍会尝试通过任务栏提醒。");
+              return;
+            }
+            localStorage.setItem("hubNotify", enable ? "yes" : "no");
+            changed();
+          } catch {
+            alert("无法设置系统通知，请检查系统权限与本机存储。");
+          }
+        }}
+      >
+        {preference("hubNotify") === "yes" ? "关闭" : "开启"}
+        后台任务完成与失败通知
+      </button>
       <small className="centerHelp">
         仅管理本次由 Hub
         启动且可确认归属的进程。未托管时，原生客户端仍可能在运行。请先连接对应账号再操作。切换账号不会迁移或重发任务。

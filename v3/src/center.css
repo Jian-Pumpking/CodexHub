@@ -226,3 +226,18 @@
     padding-inline: 7px;
   }
 }
+.localDraftOption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+}
+.localDraftOption input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}

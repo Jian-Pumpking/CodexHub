@@ -1,4 +1,4 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import {
   memo,
@@ -83,8 +83,25 @@ import {
 import "./style.css";
 import "./center.css";
 
-import { loadProfiles, storeProfiles, ownerHash } from "./profiles";
-const config = loadProfiles(localStorage);
+import { loadProfiles, storeProfiles, ownerHash, preference } from "./profiles";
+const config = loadProfiles();
+function setPreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    config.warning = "本机存储不可用，本次偏好设置可能无法保留。";
+    changed();
+  }
+}
+function flushDrafts() {
+  try {
+    for (const v of accounts.values()) v.saveDrafts();
+    return true;
+  } catch {
+    config.warning = "草稿保存失败，请检查可用空间。退出前请先复制草稿。";
+    return false;
+  }
+}
 const profiles = config.rows;
 function save() {
   try {
@@ -434,8 +451,8 @@ function App() {
   const a = accounts.get(key)!,
     c = a.chat,
     all = [...accounts.values()];
-  const [dark, theme] = useState(localStorage.hubTheme === "dark"),
-    [glow, setGlow] = useState(localStorage.hubSurface !== "plain"),
+  const [dark, theme] = useState(preference("hubTheme") === "dark"),
+    [glow, setGlow] = useState(preference("hubSurface") !== "plain"),
     [panel, show] = useState(true);
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
@@ -480,16 +497,49 @@ function App() {
   }, [pages]);
   useEffect(watchQuotaResets, []);
   useEffect(() => {
-    const render = () => update((n) => n + 1);
+    let timer: number | undefined;
+    const render = () => {
+      update((n) => n + 1);
+      if (timer === undefined)
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          if (!flushDrafts()) update((n) => n + 1);
+        }, 400);
+    };
     const win = getCurrentWindow();
+    const finished = (event: Event) => {
+      const { account, status } = (event as CustomEvent).detail;
+      if (document.hasFocus() || status === "interrupted") return;
+      void win
+        .requestUserAttention(UserAttentionType.Informational)
+        .catch(() => {});
+      if (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted" &&
+        preference("hubNotify") === "yes"
+      ) {
+        try {
+          new Notification(
+            "Codex Hub · " + (status === "completed" ? "任务完成" : "任务失败"),
+            { body: account.profile.name },
+          );
+        } catch {}
+      }
+    };
+    updates.addEventListener("task-finished", finished);
+    window.addEventListener("pagehide", flushDrafts);
     const unlisten = win.onCloseRequested(async (e) => {
       e.preventDefault();
       if (
         (login.active ||
           [...accounts.values()].some((v) => v.busy || v.dirty)) &&
-        !confirm("退出会中断登录或任务，并清除草稿，确定退出？")
+        !confirm("退出会中断登录或任务。未启用本机保存的草稿将清除，确定退出？")
       )
         return;
+      if (!flushDrafts() && !confirm("草稿保存失败，仍要退出吗？")) {
+        render();
+        return;
+      }
       await Promise.allSettled([
         login.cancel(),
         ...[...accounts.values()].map((v) => v.close()),
@@ -499,6 +549,9 @@ function App() {
     updates.addEventListener("update", render);
     return () => {
       updates.removeEventListener("update", render);
+      clearTimeout(timer);
+      updates.removeEventListener("task-finished", finished);
+      window.removeEventListener("pagehide", flushDrafts);
       void unlisten.then((fn) => fn());
     };
   }, []);
@@ -676,6 +729,12 @@ function App() {
     if (v.busy || v.nativeAction || v.nativeOpening || accounts.size === 1)
       return;
     if (!confirm("移除账号并清除该标签草稿？本地 Codex 文件将保留。")) return;
+    try {
+      if (v.profile.saveDrafts) v.clearDrafts();
+    } catch {
+      setProblem("无法清除本机草稿，请检查存储。");
+      return;
+    }
     void v.close();
     v.trace.clear();
     accounts.delete(v.key);
@@ -697,7 +756,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 16</span>
+        <span className="alpha">Alpha 17</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -724,7 +783,7 @@ function App() {
           aria-pressed={glow}
           title={glow ? "切换到轻量主题" : "切换到柔光主题"}
           onClick={() => {
-            localStorage.hubSurface = glow ? "plain" : "glow";
+            setPreference("hubSurface", glow ? "plain" : "glow");
             setGlow(!glow);
           }}
         >
@@ -734,7 +793,7 @@ function App() {
         <button
           title={dark ? "切换到浅色" : "切换到深色"}
           onClick={() => {
-            localStorage.hubTheme = dark ? "light" : "dark";
+            setPreference("hubTheme", dark ? "light" : "dark");
             theme(!dark);
           }}
         >
@@ -920,7 +979,7 @@ function App() {
           <div className="label">
             项目与会话
             <button
-              title="刷新会话"
+              title="重新同步全部已加载的会话页"
               disabled={!a.ready || a.loading}
               onClick={() => a.refresh()}
             >
@@ -942,7 +1001,8 @@ function App() {
                 >
                   <Pencil />
                   <span>
-                    草稿 · {base(draft.dir)} · {draft.draft.slice(0, 28)}
+                    {draft.pendingCheck ? "待核对" : "草稿"} · {base(draft.dir)}{" "}
+                    · {draft.draft.slice(0, 28)}
                   </span>
                 </button>
               ))}
@@ -1116,7 +1176,12 @@ function App() {
         {c.pendingCheck && a.ready && !a.failedOpen && (
           <div className="targetWarning" role="alert">
             <div>
-              <strong>任务状态待确认 · {c.id.slice(-6)}</strong>
+              <strong>
+                任务状态待确认 · {c.id.slice(-6)}
+                {c.pendingCheck.turnId
+                  ? " / " + c.pendingCheck.turnId.slice(-6)
+                  : ""}
+              </strong>
               <span>{c.pendingCheck.note}</span>
             </div>
             <button
@@ -1131,7 +1196,7 @@ function App() {
                 onClick={() => {
                   if (
                     confirm(
-                      "将重新读取服务端历史并保留草稿。请核对是否已执行，避免重复发送。",
+                      "将重新核对原任务。已完成的提问不会再次填入输入框，其他草稿会保留。",
                     )
                   )
                     void a.reviewSubmission();
@@ -1663,6 +1728,35 @@ function App() {
                         </button>
                       </div>
                       {v.ready && <QuotaDetails account={v} />}
+                      {v.ready && (
+                        <label className="localDraftOption">
+                          <input
+                            type="checkbox"
+                            checked={!!v.profile.saveDrafts}
+                            onChange={(e) => {
+                              const enabled = e.target.checked;
+                              if (
+                                !confirm(
+                                  enabled
+                                    ? "将此账号的草稿和待核对提问以明文保存在本机，重启后恢复。请勿保存敏感信息。"
+                                    : "关闭并删除此账号保存的本机草稿？当前窗口中的内容将保留。",
+                                )
+                              )
+                                return;
+                              try {
+                                if (!enabled) v.clearDrafts();
+                                v.profile.saveDrafts = enabled;
+                                save();
+                                flushDrafts();
+                                changed();
+                              } catch {
+                                alert("本机草稿设置失败，请检查存储。");
+                              }
+                            }}
+                          />
+                          在本机自动保存草稿
+                        </label>
+                      )}
                     </>
                   )}
                 />

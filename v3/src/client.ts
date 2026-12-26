@@ -7,6 +7,7 @@ import { SessionTrace, hubVersion } from "./trace.ts";
 import { ownerHash } from "./profiles.ts";
 export type Profile = {
   ownerHash?: string;
+  saveDrafts?: boolean;
   key: string;
   name: string;
   home: string;
@@ -157,6 +158,7 @@ export function relatedEntry(t: Entry, c: Conversation) {
 }
 export class Conversation {
   pendingCheck?: {
+    turnId?: string;
     request: number;
     checking: boolean;
     idle: boolean;
@@ -492,7 +494,7 @@ export class Account {
   cursor = "";
   loading = false;
   private queuedRefresh = false;
-  private paged = false;
+  private pagesLoaded = 1;
   failedOpen?: Entry;
   search = "";
   approval: Packet[] = [];
@@ -504,7 +506,10 @@ export class Account {
     const listed = new Set(this.list.map((t) => t.id));
     return [...this.cache.values()].filter(
       (c) =>
-        c !== this.chat && c.dir && c.draft && (!c.id || !listed.has(c.id)),
+        c !== this.chat &&
+        c.dir &&
+        (c.draft || c.pendingCheck) &&
+        (!c.id || !listed.has(c.id)),
     );
   }
   restoreDraft(c: Conversation) {
@@ -536,6 +541,81 @@ export class Account {
   }
   get dirty() {
     return !!this.chat.draft || [...this.cache.values()].some((c) => c.draft);
+  }
+  private restoredDrafts = false;
+  private lastSavedDrafts = "";
+  private get draftKey() {
+    return "hubDraft17:" + this.profile.ownerHash;
+  }
+  clearDrafts() {
+    if (this.profile.ownerHash) localStorage.removeItem(this.draftKey);
+    this.lastSavedDrafts = "";
+  }
+  saveDrafts() {
+    if (
+      !this.profile.saveDrafts ||
+      !this.profile.ownerHash ||
+      !this.restoredDrafts
+    )
+      return;
+    const rows = [];
+    for (const c of new Set([this.chat, ...this.cache.values()])) {
+      const pending =
+        c.pendingCheck ??
+        (this.chat === c && this.submitted
+          ? { text: this.submitted.text, turnId: this.turn || undefined }
+          : undefined);
+      if (!c.draft && !pending) continue;
+      rows.push({
+        id: c.id,
+        dir: c.dir,
+        draft: c.draft,
+        submitted: pending?.text,
+        turnId: pending?.turnId,
+      });
+    }
+    const data = JSON.stringify(rows);
+    if (data === this.lastSavedDrafts) return;
+    if (rows.length) localStorage.setItem(this.draftKey, data);
+    else localStorage.removeItem(this.draftKey);
+    this.lastSavedDrafts = data;
+  }
+  private restoreLocalDrafts() {
+    if (this.restoredDrafts || !this.profile.ownerHash) return;
+    this.restoredDrafts = true;
+    if (!this.profile.saveDrafts) return;
+    try {
+      const rows = JSON.parse(localStorage.getItem(this.draftKey) ?? "[]");
+      if (!Array.isArray(rows)) throw Error();
+      for (const row of rows) {
+        if (
+          !row ||
+          typeof row.id !== "string" ||
+          typeof row.draft !== "string" ||
+          typeof row.dir !== "string" ||
+          row.id.startsWith("new:")
+        )
+          continue;
+        const key = row.id || "new:" + normalize(row.dir);
+        const c = this.cache.get(key) ?? new Conversation(row.dir);
+        c.id = row.id;
+        if (!c.draft) c.draft = row.draft;
+        if (c.id && typeof row.submitted === "string" && row.submitted) {
+          c.pendingCheck = {
+            request: -1,
+            text: row.submitted,
+            turnId: typeof row.turnId === "string" ? row.turnId : undefined,
+            checking: false,
+            idle: false,
+            note: "上次任务结果未确认，请核对原会话。",
+          };
+        }
+        this.cache.set(key, c);
+      }
+    } catch {
+      this.error = "本机草稿读取失败，请检查存储是否可用。";
+      this.restoredDrafts = false;
+    }
   }
   private write(data: Packet) {
     return invoke("packet", { key: this.key, epoch: this.epoch, data });
@@ -616,8 +696,9 @@ export class Account {
         turnId: this.turn,
       });
     if (this.submitted) {
-      if (!this.turn && !this.turnError && !this.chat.pendingCheck) {
+      if ((this.turn || !this.turnError) && !this.chat.pendingCheck) {
         this.chat.pendingCheck = {
+          turnId: this.turn || undefined,
           request: -1,
           checking: false,
           idle: false,
@@ -742,6 +823,7 @@ export class Account {
       }
       this.plan = account.planType;
       this.ready = true;
+      this.restoreLocalDrafts();
       this.status = "已连接";
       this.restarting = false;
       if (restart) {
@@ -754,6 +836,7 @@ export class Account {
       }
       this.busy = false;
       const check = this.refreshQuota();
+      if (this.chat.pendingCheck) void this.checkSubmission();
       void this.refresh();
       void this.refreshModels();
       await check;
@@ -882,31 +965,35 @@ export class Account {
     this.loading = true;
     changed();
     try {
-      const r = await this.rpc("thread/list", {
-        archived: false,
-        currentAccountOnly: true,
-        sortKey: "updated_at",
-        limit: 60,
-        ...(more ? { cursor: this.cursor } : {}),
-      });
-      if (epoch !== this.epoch) return;
-      // A background page-one refresh must not rewind an expanded history.
-      const retain = !more && this.paged && !!r.nextCursor;
-      const page = new Map<string, Entry>(r.data.map((e: Entry) => [e.id, e]));
-      if (retain) {
-        for (const old of this.list)
-          if (!page.has(old.id)) page.set(old.id, old);
-      }
-      this.list = more
-        ? [
-            ...new Map([
-              ...this.list.map((e) => [e.id, e] as const),
-              ...page,
-            ]).values(),
-          ]
-        : [...page.values()];
-      if (!retain) this.cursor = r.nextCursor || "";
-      this.paged = more || retain;
+      // Publish one coherent snapshot. Never reuse old rows merely because
+      // the new first page has a continuation cursor.
+      const page = new Map<string, Entry>();
+      if (more) for (const row of this.list) page.set(row.id, row);
+      let cursor = more ? this.cursor : "",
+        count = 0;
+      const seenCursors = new Set<string>();
+      do {
+        seenCursors.add(cursor);
+        const r = await this.rpc("thread/list", {
+          archived: false,
+          currentAccountOnly: true,
+          sortKey: "updated_at",
+          limit: 60,
+          ...(cursor ? { cursor } : {}),
+        });
+        if (epoch !== this.epoch) return;
+        if (!Array.isArray(r.data)) throw Error("历史列表响应无效");
+        for (const row of r.data)
+          if (row.id && (more || !page.has(row.id))) page.set(row.id, row);
+        count++;
+        cursor = r.nextCursor || "";
+        if (cursor && seenCursors.has(cursor))
+          throw Error("历史分页游标重复，请重试。");
+      } while (!more && cursor && count < this.pagesLoaded);
+      this.list = [...page.values()];
+      this.cursor = cursor;
+      this.pagesLoaded = more ? this.pagesLoaded + 1 : count;
+      if (this.error.startsWith("会话列表加载失败。")) this.error = "";
       void this.checkSources(epoch);
       this.trace.record(
         "refresh",
@@ -980,90 +1067,99 @@ export class Account {
       });
       if (epoch !== this.epoch) return;
       if (!e.id || thread.id !== e.id) throw Error("会话标识不一致");
-      const c = this.cache.get(e.id) || new Conversation(thread.cwd);
-      c.id = e.id;
-      this.rememberSource(e.id, thread.forkedFromId || e.forkedFromId);
-      c.forkedFromId = this.lineage.get(e.id) || undefined;
-      c.name = title({
-        ...e,
-        forkedFromId: c.forkedFromId,
-      });
-      c.savedModel = thread.model ?? c.savedModel;
-      c.savedEffort = thread.reasoningEffort ?? c.savedEffort;
-      // Preserve unsent per-conversation choices when revisiting a draft.
-      if (!c.draft) {
-        c.model = "";
-        c.effort = "";
-      }
-      c.dir = thread.cwd || e.cwd;
-      c.attached = false;
-      c.writable = false;
-      c.messages = [];
-      const last = thread.turns?.at(-1);
-      if (c.task && (last?.id !== c.task.id || last.status !== c.task.outcome))
-        c.task = undefined;
-      if (
-        !c.task &&
-        last?.id &&
-        Object.hasOwn(outcomes, last.status) &&
-        Number.isSafeInteger(last.durationMs) &&
-        last.durationMs >= 0
-      ) {
-        c.task = new TurnMonitor(last.id, 0);
-        c.task.finish(last.status, last.durationMs);
-      }
-      for (const t of thread.turns || []) {
-        if (t.status === "completed" || t.status === "interrupted")
-          c.failures.delete(t.id);
-        const failure =
-          c.failures.get(t.id) ??
-          (t.status === "failed" ? explain(t.error).message : undefined);
-        for (const item of t.items || []) {
-          if (item.type === "agentMessage")
-            c.messages.push({
-              role: "assistant",
-              text: item.text,
-              id: item.id,
-            });
-          if (item.type === "userMessage")
-            c.messages.push({
-              role: "user",
-              failure,
-              text: item.content
-                .map((v: Packet) => (v.type === "text" ? v.text : "[附件]"))
-                .join("\n"),
-            });
-        }
-      }
-      this.cache.set(e.id, c);
-      this.failedOpen = undefined;
-      this.chat = c;
-      this.trace.record("opened", {
-        afterId: c.id,
-        count: thread.turns?.length,
-        forkedFromId: c.forkedFromId,
-      });
+      this.applyHistory(e, thread);
     } catch (err) {
       this.trace.record("open_failed", {
         threadId: e.id,
         afterId: this.chat.id,
       });
-      if (epoch === this.epoch) {
+      if (epoch === this.epoch)
         this.error = "打开会话失败。" + explain(err).message;
-      }
     } finally {
       if (epoch === this.epoch) {
         this.busy = false;
-        this.doing = "";
         changed();
       }
     }
   }
-  async checkSubmission() {
+  private applyHistory(e: Entry, thread: Packet) {
+    const c = this.cache.get(e.id) || new Conversation(thread.cwd);
+    c.id = e.id;
+    this.rememberSource(e.id, thread.forkedFromId || e.forkedFromId);
+    c.forkedFromId = this.lineage.get(e.id) || undefined;
+    c.name = title({
+      ...e,
+      forkedFromId: c.forkedFromId,
+    });
+    c.savedModel = thread.model ?? c.savedModel;
+    c.savedEffort = thread.reasoningEffort ?? c.savedEffort;
+    // Preserve unsent per-conversation choices when revisiting a draft.
+    if (!c.draft) {
+      c.model = "";
+      c.effort = "";
+    }
+    c.dir = thread.cwd || e.cwd;
+    c.attached = false;
+    c.writable = false;
+    c.messages = [];
+    const last = thread.turns?.at(-1);
+    if (c.task && (last?.id !== c.task.id || last.status !== c.task.outcome))
+      c.task = undefined;
+    if (
+      !c.task &&
+      last?.id &&
+      Object.hasOwn(outcomes, last.status) &&
+      Number.isSafeInteger(last.durationMs) &&
+      last.durationMs >= 0
+    ) {
+      c.task = new TurnMonitor(last.id, 0);
+      c.task.finish(last.status, last.durationMs);
+    }
+    for (const t of thread.turns || []) {
+      if (t.status === "completed" || t.status === "interrupted")
+        c.failures.delete(t.id);
+      const failure =
+        c.failures.get(t.id) ??
+        (t.status === "failed" ? explain(t.error).message : undefined);
+      for (const item of t.items || []) {
+        if (item.type === "agentMessage")
+          c.messages.push({
+            role: "assistant",
+            text: item.text,
+            id: item.id,
+          });
+        if (item.type === "userMessage")
+          c.messages.push({
+            role: "user",
+            failure,
+            text: item.content
+              .map((v: Packet) => (v.type === "text" ? v.text : "[附件]"))
+              .join("\n"),
+          });
+      }
+    }
+    this.cache.set(e.id, c);
+    this.failedOpen = undefined;
+    this.chat = c;
+    this.trace.record("opened", {
+      afterId: c.id,
+      count: thread.turns?.length,
+      forkedFromId: c.forkedFromId,
+    });
+    this.doing = "";
+  }
+  async checkSubmission(review = false) {
     const c = this.chat,
       state = c.pendingCheck,
       epoch = this.epoch;
-    if (!state || !this.ready || state.checking || !c.id) return;
+    if (
+      !state ||
+      !this.ready ||
+      state.checking ||
+      !c.id ||
+      (review && !state.idle)
+    )
+      return;
     state.checking = true;
     state.idle = false;
     state.note = "正在核对原会话的任务状态…";
@@ -1073,20 +1169,40 @@ export class Account {
         threadId: c.id,
         includeTurns: true,
       });
-      if (this.epoch !== epoch || c.pendingCheck !== state) return;
-      if (thread?.id !== c.id || !Array.isArray(thread.turns)) throw Error();
+      if (
+        this.epoch !== epoch ||
+        c.pendingCheck !== state ||
+        this.chat !== c ||
+        this.turn ||
+        this.failedOpen
+      )
+        return;
+      if (
+        thread?.id !== c.id ||
+        !Array.isArray(thread.turns) ||
+        (thread.cwd && !sameProject(thread.cwd, c.dir))
+      )
+        throw Error();
       const last = thread.turns.at(-1);
+      const known = state.turnId
+        ? thread.turns.find((t: Packet) => t.id === state.turnId)
+        : undefined;
       if (
         thread.status?.type === "active" ||
-        last?.status === "inProgress" ||
+        thread.turns.some((t: Packet) => t.status === "inProgress") ||
         this.approval.length
       ) {
         state.note = "原会话有任务进行中，暂不可重发。请等待任务完成后核对。";
       } else if (
-        (!last || Object.hasOwn(outcomes, last.status)) &&
-        (!thread.status || thread.status.type === "idle")
+        state.turnId &&
+        (!known || !Object.hasOwn(outcomes, known.status))
       ) {
-        state.idle = true;
+        state.note = "未查到原任务的结束状态，仍暂停发送。请稍后核对。";
+      } else if (
+        (!last || Object.hasOwn(outcomes, last.status)) &&
+        (thread.status?.type === "idle" ||
+          (known && thread.status?.type === "notLoaded"))
+      ) {
         const same = last?.items?.some(
           (i: Packet) =>
             i.type === "userMessage" &&
@@ -1094,9 +1210,36 @@ export class Account {
               (x: Packet) => x.type === "text" && x.text === state.text,
             ),
         );
-        state.note = same
-          ? "最近一轮包含相同提问，可能已执行。请查看历史，避免重复提交。"
-          : "未发现运行中的任务，仍需检查历史确认是否已执行。";
+        const completed = known
+          ? known.status === "completed"
+          : same && last.status === "completed";
+        if (review) {
+          const entry = this.list.find((t) => t.id === c.id) ?? {
+            id: c.id,
+            cwd: c.dir,
+            name: c.name,
+            updatedAt: 0,
+          };
+          this.applyHistory(entry, thread);
+          if (completed && c.draft === state.text) c.draft = "";
+          else if (!completed && !c.draft) c.draft = state.text;
+          c.pendingCheck = undefined;
+          this.submitted =
+            this.earlyPlan =
+            this.earlyUsage =
+            this.turnError =
+              undefined;
+          this.busy = false;
+          this.error = "";
+          void this.refresh();
+          return;
+        }
+        state.idle = true;
+        state.note = completed
+          ? "已找到完成记录，查看历史后不会重新填入原提问。"
+          : same
+            ? "最近一轮包含相同提问，可能已执行。请查看历史，避免重复提交。"
+            : "未发现运行中的任务，仍需检查历史确认是否已执行。";
       } else state.note = "服务尚未确认空闲，请稍后重新核对。";
     } catch {
       state.note = "核对失败，仍暂停发送。请稍后重试。";
@@ -1106,28 +1249,7 @@ export class Account {
     }
   }
   async reviewSubmission() {
-    const c = this.chat,
-      state = c.pendingCheck;
-    if (
-      !this.ready ||
-      !state?.idle ||
-      state.checking ||
-      this.approval.length ||
-      this.turn
-    )
-      return;
-    // Reload the server's history. Never automatically resend the saved text.
-    if (!c.draft) c.draft = state.text;
-    c.pendingCheck = undefined;
-    c.attached = false;
-    this.submitted =
-      this.earlyPlan =
-      this.earlyUsage =
-      this.turnError =
-        undefined;
-    this.busy = false;
-    this.doing = "";
-    await this.reloadCurrent();
+    if (!this.approval.length && !this.turn) await this.checkSubmission(true);
   }
   send() {
     return this.submit(false);
@@ -1434,6 +1556,11 @@ export class Account {
     this.busy = false;
     this.clearApprovals();
     this.unread = true;
+    updates.dispatchEvent(
+      new CustomEvent("task-finished", {
+        detail: { account: this, status: turn.status },
+      }),
+    );
     void this.refresh();
   }
   async stop() {

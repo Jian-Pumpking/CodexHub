@@ -114,6 +114,8 @@ export function explain(error: unknown) {
 // Keep a denial until a fresh usage read confirms recovery. A reset time
 // or a sparse account/rateLimits/updated event alone is not permission.
 export class Usage {
+  // A different window, a reset timestamp or a push alone cannot lift a denial.
+  private exhausted: Snapshot = {};
   private periods: Snapshot = {};
   // A push notification can contain a single window. Unspecified windows
   // remain valid until an authoritative read replaces the snapshot.
@@ -152,11 +154,21 @@ export class Usage {
     const current = this.revision === revision;
     if (!current && !denial) return false;
     // A progress event cannot supply the missing evidence for recovery.
-    if (!denial && !quotaDetails(snapshot).length) return false;
+    if (
+      !denial &&
+      !quotaDetails(snapshot).length &&
+      !(
+        this.exhausted.individualLimit &&
+        snapshot?.individualLimit?.limit === "unlimited"
+      )
+    )
+      return false;
+    if (current) this.confirmPeriods(snapshot);
     this.update(
       denial ? snapshot : this.mergeWindows(snapshot ?? {}, newer ?? {}),
       allowed,
       current,
+      true,
     );
     return true;
   }
@@ -175,14 +187,39 @@ export class Usage {
     this.empty = true;
     this.remaining = 0;
   }
+  private confirmPeriods(q?: Snapshot | null) {
+    for (const key of ["primary", "secondary"] as const) {
+      const used = q?.[key]?.usedPercent;
+      if (typeof used === "number" && used >= 0 && used < 100)
+        delete this.exhausted[key];
+    }
+    const cap = q?.individualLimit;
+    if (
+      cap &&
+      (cap.limit === "unlimited" ||
+        (cap.remainingPercent > 0 && cap.remainingPercent <= 100))
+    )
+      delete this.exhausted.individualLimit;
+  }
   update(
     q: Snapshot | null | undefined,
     allowed?: boolean | null,
     fromRead = false,
+    alreadyConfirmed = false,
   ) {
+    if (fromRead && !alreadyConfirmed) this.confirmPeriods(q);
     if (this.progress && !fromRead && q)
       this.progress = this.mergeWindows(this.progress, q);
     this.periods = this.mergeWindows(fromRead ? {} : this.periods, q ?? {});
+    const incoming = quotaDetails(q);
+    for (const key of ["primary", "secondary"] as const) {
+      const w = this.periods[key];
+      if (w && (w.usedPercent ?? 0) >= 100) this.exhausted[key] = w;
+    }
+    const cap = this.periods.individualLimit;
+    if (cap && cap.limit !== "unlimited" && cap.remainingPercent <= 0)
+      this.exhausted.individualLimit = cap;
+    this.periods = { ...this.periods, ...this.exhausted };
     if (allowed === false) this.denied = true;
     if (fromRead && allowed === true) this.denied = false;
     if (q?.spendControlReached === true) this.spendBlocked = true;
@@ -195,7 +232,7 @@ export class Usage {
     // Positive progress notifications must not cancel a pending recovery check.
     if (
       q?.rateLimitReachedType ||
-      left === 0 ||
+      incoming.some((w) => w.remaining === 0) ||
       allowed === false ||
       q?.spendControlReached === true
     )
@@ -204,7 +241,9 @@ export class Usage {
     else if (
       fromRead &&
       (allowed === true ||
-        (allowed === undefined && left !== undefined && left > 0))
+        (allowed === undefined &&
+          ((left !== undefined && left > 0) ||
+            q?.individualLimit?.limit === "unlimited")))
     )
       this.empty = false;
     if (this.blocked) {

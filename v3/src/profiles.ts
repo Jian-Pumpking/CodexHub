@@ -18,6 +18,7 @@ function decode(raw: string | null): Profile[] | undefined {
           (x) => typeof x === "string" && x.trim(),
         ) ||
         keys.has(row.key) ||
+        (row.saveDrafts !== undefined && typeof row.saveDrafts !== "boolean") ||
         ![row.group, row.note, row.tags].every(
           (x) => x === undefined || typeof x === "string",
         ) ||
@@ -34,11 +35,31 @@ function decode(raw: string | null): Profile[] | undefined {
   }
 }
 
-export function loadProfiles(storage: Storage) {
+export function preference(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+export function loadProfiles(storage?: Storage) {
+  try {
+    return readProfiles(storage ?? localStorage);
+  } catch {
+    return {
+      rows: defaults(),
+      warning:
+        "无法读取本机存储，当前使用默认入口。请核对账号目录，设置可能无法保存。",
+    };
+  }
+}
+function readProfiles(storage: Storage) {
   const raw = storage.getItem("hubProfiles");
   const valid = decode(raw);
   if (valid) return { rows: valid, warning: "" };
-  const backup = decode(storage.getItem("hubProfilesBackup"));
+  const backup =
+    decode(storage.getItem("hubProfilesPending")) ??
+    decode(storage.getItem("hubProfilesBackup"));
   if (raw === null && !backup) return { rows: defaults(), warning: "" };
   return {
     rows: backup ?? defaults(),
@@ -54,8 +75,13 @@ export function storeProfiles(storage: Storage, rows: Profile[]) {
   const prior = storage.getItem("hubProfiles");
   if (prior !== null && !decode(prior))
     storage.setItem("hubProfilesDamaged", prior);
+  // Keep the new generation available if updating the mirror is interrupted.
+  // A valid primary always takes precedence over an uncommitted journal.
+  storage.setItem("hubProfilesPending", data);
   storage.setItem("hubProfiles", data);
   storage.setItem("hubProfilesBackup", data);
+  if (storage.removeItem) storage.removeItem("hubProfilesPending");
+  else storage.setItem("hubProfilesPending", "null");
 }
 
 export async function ownerHash(profile: Profile, email: string) {

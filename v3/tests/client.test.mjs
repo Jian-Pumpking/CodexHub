@@ -1273,6 +1273,7 @@ test("quota recovery checks each connected account once at its own latest deadli
       result: {
         rateLimits: {
           primary: { usedPercent: key === "b" ? 20 : 100, resetsAt: 20 },
+          secondary: { usedPercent: key === "b" ? 30 : 100, resetsAt: 20 },
         },
       },
     });
@@ -2355,6 +2356,12 @@ test("a queued refresh updates first page without losing older IDs or rewinding 
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(p.params.cursor, "two");
+  a.receive({
+    id: p.id,
+    result: { data: [{ id: "two" }], nextCursor: "three" },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(
     a.list.map((t) => t.id),
     ["new", "one", "two"],
@@ -2455,4 +2462,219 @@ test("idle cleanup evicts completed used sessions but keeps unsent drafts", () =
   a.releaseIdle();
   assert.equal(a.cache.size, 32);
   assert.ok([...a.cache.values()].some((c) => c.draft === "keep"));
+});
+test("disconnect after acceptance requires the original turn, then removes only the completed prompt", async () => {
+  for (const next of ["", "next draft"]) {
+    const a = account();
+    prepare(a, "original");
+    replyOn(a, () => ({ turn: { id: "sent", status: "inProgress" } }));
+    await a.send();
+    a.chat.draft = next;
+    await a.close("offline");
+    a.epoch = "new";
+    a.ready = true;
+    assert.equal(a.chat.pendingCheck.turnId, "sent");
+    const thread = {
+      id: "thread",
+      cwd: "D:/src",
+      status: { type: "idle" },
+      turns: [{ id: "other", status: "completed", items: [] }],
+    };
+    const calls = replyOn(a, (p) =>
+      p.method === "thread/read" ? { thread } : { data: [] },
+    );
+    await a.send();
+    await a.checkSubmission();
+    assert.equal(a.chat.pendingCheck.idle, false);
+    thread.turns.unshift({ id: "sent", status: "completed", items: [] });
+    await a.checkSubmission();
+    assert.ok(a.chat.pendingCheck.idle);
+    await a.reviewSubmission();
+    assert.equal(a.chat.draft, next);
+    assert.ok(!a.sendBlocked && !a.busy);
+    assert.ok(calls.every((p) => p.method !== "turn/start"));
+  }
+});
+
+test("review must not unlock when final read is active, stale, missing or failed", async () => {
+  for (const result of [
+    { id: "thread", turns: [], status: { type: "active" } },
+    { id: "wrong", turns: [], status: { type: "idle" } },
+    { id: "thread", turns: [] },
+    null,
+  ]) {
+    const a = account();
+    await expireSubmission(a, {
+      id: "thread",
+      turns: [],
+      status: { type: "idle" },
+    });
+    assert.ok(a.chat.pendingCheck.idle);
+    write = (p) =>
+      a.receive({
+        id: p.id,
+        ...(result
+          ? { result: { thread: result } }
+          : { error: { message: "network" } }),
+      });
+    await a.reviewSubmission();
+    assert.ok(a.sendBlocked && !a.chat.pendingCheck.idle);
+    assert.equal(a.chat.pendingCheck.text, "once");
+  }
+});
+
+test("an exhausted quota window needs its own fresh evidence even after a positive push", async () => {
+  const a = account();
+  a.usage.update(
+    {
+      primary: { usedPercent: 10 },
+      secondary: { usedPercent: 100, resetsAt: 123 },
+      individualLimit: { limit: "limited", remainingPercent: 0 },
+    },
+    true,
+    true,
+  );
+  const data = { primary: { usedPercent: 31 } };
+  replyOn(a, () => ({ rateLimits: data, ordinaryUsageAllowed: true }));
+  notify(a, "account/rateLimits/updated", {
+    rateLimits: { secondary: { usedPercent: 45 } },
+  });
+  await a.refreshQuota();
+  assert.ok(a.quotaBlocked && !a.recovered);
+  assert.equal(a.usage.resetAt, 123);
+  data.secondary = { usedPercent: 45 };
+  await a.refreshQuota();
+  assert.ok(a.quotaBlocked);
+  data.individualLimit = { limit: "unlimited" };
+  await a.refreshQuota();
+  assert.equal(a.quota, 55);
+  assert.ok(a.recovered);
+});
+
+test("refresh replays expanded pages with new cursors and drops disappeared entries atomically", async () => {
+  const a = account();
+  const page = (ids, nextCursor) => ({
+    data: ids.map((id) => ({ id })),
+    nextCursor,
+  });
+  const pages = [
+    page(["a", "gone"], "old"),
+    page(["c"], "old2"),
+    page(["new", "a"], "next"),
+    page(["c"], "last"),
+  ];
+  const calls = replyOn(a, () => pages.shift());
+  await a.refresh();
+  await a.refresh(true);
+  await a.refresh();
+  assert.equal(calls[3].params.cursor, "next");
+  assert.deepEqual(
+    a.list.map((x) => x.id),
+    ["new", "a", "c"],
+  );
+  assert.equal(a.cursor, "last");
+  const before = a.list;
+  replyOn(a, () => page(["bad"], "loop"));
+  await a.refresh();
+  assert.equal(a.list, before);
+  assert.equal(a.cursor, "last");
+});
+
+test("blocked storage falls back and interrupted mirror writes cannot resurrect a removed custom account", async () => {
+  const { defaults, loadProfiles, storeProfiles } =
+    await import("../src/profiles.ts");
+  const map = new Map();
+  let fail = false;
+  const store = {
+    getItem: (k) => map.get(k) ?? null,
+    removeItem: (k) => map.delete(k),
+    setItem: (k, v) => {
+      if (fail && k === "hubProfilesBackup") throw Error("quota");
+      map.set(k, v);
+    },
+  };
+  storeProfiles(store, [
+    ...defaults(),
+    { key: "removed", name: "X", home: "dummy" },
+  ]);
+  fail = true;
+  assert.throws(() => storeProfiles(store, [defaults()[0]]));
+  map.set("hubProfiles", "[");
+  assert.deepEqual(loadProfiles(store).rows, [defaults()[0]]);
+  assert.ok(
+    loadProfiles({
+      getItem() {
+        throw Error("disabled");
+      },
+    }).warning,
+  );
+});
+
+test("draft storage is opt-in, owner-scoped, and restores pending turn locks without write access", async () => {
+  const original = globalThis.localStorage;
+  const map = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  };
+  try {
+    const a = account();
+    a.profile.ownerHash = "owner";
+    a.restoreLocalDrafts();
+    prepare(a, "sample");
+    a.chat.writable = true;
+    a.saveDrafts();
+    assert.ok(!map.has("hubDraft17:owner"));
+    a.profile.saveDrafts = true;
+    replyOn(a, () => ({ turn: { id: "one", status: "inProgress" } }));
+    await a.send();
+    a.chat.draft = "next";
+    a.saveDrafts();
+    const b = account("b");
+    b.profile.saveDrafts = true;
+    b.profile.ownerHash = "other";
+    b.restoreLocalDrafts();
+    assert.ok(!b.cache.has("thread"));
+    const c = new Account({ ...a.profile });
+    c.restoreLocalDrafts();
+    const restored = c.cache.get("thread");
+    assert.equal(restored.draft, "next");
+    assert.equal(restored.pendingCheck.turnId, "one");
+    assert.ok(!restored.writable && !restored.attached);
+    c.clearDrafts();
+    assert.ok(!map.has("hubDraft17:owner"));
+  } finally {
+    if (original === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = original;
+  }
+});
+test("terminal error notifications alone cannot authorize a disconnected retry", async () => {
+  const a = account();
+  prepare(a, "original");
+  replyOn(a, () => ({ turn: { id: "accepted", status: "inProgress" } }));
+  await a.send();
+  notify(a, "error", {
+    turnId: "accepted",
+    willRetry: false,
+    error: { message: "network" },
+  });
+  await a.close("offline");
+  assert.equal(a.chat.pendingCheck.turnId, "accepted");
+  assert.ok(a.sendBlocked);
+});
+
+test("the same ID under another project cannot unlock a pending submission", async () => {
+  const a = account();
+  const thread = {
+    id: "thread",
+    cwd: "D:/src",
+    turns: [],
+    status: { type: "idle" },
+  };
+  await expireSubmission(a, thread);
+  assert.ok(a.chat.pendingCheck.idle);
+  thread.cwd = "D:/other";
+  await a.reviewSubmission();
+  assert.ok(a.sendBlocked && !a.chat.pendingCheck.idle);
 });
