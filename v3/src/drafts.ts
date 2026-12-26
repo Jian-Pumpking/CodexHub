@@ -1,0 +1,228 @@
+import { normalize } from "./projects.ts";
+
+export type HistoryBoundary = { count: number; last: string };
+export type DraftRow = {
+  id: string;
+  dir: string;
+  draft: string;
+  submitted?: string;
+  turnId?: string;
+  boundary?: HistoryBoundary;
+  returned?: boolean;
+};
+export type SavedDraft = { key: string; row: DraftRow; at: number };
+export const draftSlot = (r: DraftRow) => r.id || "new:" + normalize(r.dir);
+
+function parse(value: string | null) {
+  try {
+    return JSON.parse(value ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+// Construct the record field by field. A draft cannot grant permissions or
+// restore account metadata, even if the local store has been edited.
+function decode(value: unknown): DraftRow | undefined {
+  if (!value || typeof value !== "object") return;
+  const v = value as DraftRow;
+  if (
+    typeof v.id !== "string" ||
+    v.id.startsWith("new:") ||
+    typeof v.dir !== "string" ||
+    typeof v.draft !== "string"
+  )
+    return;
+  const row: DraftRow = { id: v.id, dir: v.dir, draft: v.draft };
+  if (v.id && typeof v.submitted === "string" && v.submitted) {
+    row.submitted = v.submitted;
+    if (typeof v.turnId === "string" && v.turnId) row.turnId = v.turnId;
+    const b = v.boundary;
+    if (
+      b &&
+      Number.isSafeInteger(b.count) &&
+      b.count >= 0 &&
+      typeof b.last === "string" &&
+      Boolean(b.count) === Boolean(b.last)
+    )
+      row.boundary = { count: b.count, last: b.last };
+    if (v.returned === true) row.returned = true;
+  }
+  if (row.draft || row.submitted) return row;
+}
+const same = (a: DraftRow, b: DraftRow) =>
+  JSON.stringify(a) === JSON.stringify(b);
+
+// Each write gets its own immutable key. A window may retire only a revision
+// it actually loaded or wrote. Two overlapping edits therefore leave two
+// recoverable copies, even if both tabs initially saw the same revision.
+export class DraftStore {
+  private own = new Map<string, SavedDraft>();
+  private prefix: string;
+  private legacy: string;
+  private off: string;
+  copies: SavedDraft[] = [];
+  notice = "";
+  constructor(
+    private storage: Storage,
+    owner: string,
+  ) {
+    this.prefix = "hubDraft18:" + owner + ":";
+    this.legacy = "hubDraft17:" + owner;
+    this.off = "hubDraftOff18:" + owner;
+  }
+  get disabled() {
+    return !!this.storage.getItem(this.off);
+  }
+  enable() {
+    this.storage.removeItem(this.off);
+  }
+  matches(key: string | null) {
+    return !key || key === this.off || key.startsWith(this.prefix);
+  }
+  private keys() {
+    const keys: string[] = [];
+    for (let i = 0; i < this.storage.length; i++) {
+      const key = this.storage.key(i);
+      if (key?.startsWith(this.prefix)) keys.push(key);
+    }
+    return keys;
+  }
+  clear() {
+    this.storage.setItem(this.off, "1");
+    this.storage.removeItem(this.legacy);
+    this.storage.removeItem(this.legacy + ":damaged");
+    for (const key of this.keys()) this.storage.removeItem(key);
+    this.own.clear();
+    this.copies = [];
+    this.notice = "";
+  }
+  private write(row: DraftRow): SavedDraft {
+    const key = this.prefix + crypto.randomUUID();
+    const at = Date.now();
+    const data = JSON.stringify({ row, at });
+    this.storage.setItem(key, data);
+    try {
+      this.storage.setItem(key + ":copy", data);
+      if (this.disabled) throw Error("本机草稿已关闭");
+    } catch (e) {
+      this.storage.removeItem(key);
+      this.storage.removeItem(key + ":copy");
+      throw e;
+    }
+    return { key, row, at };
+  }
+  private scan() {
+    const found: SavedDraft[] = [];
+    const keys = new Set(this.keys().map((k) => k.replace(/:copy$/, "")));
+    for (const key of keys) {
+      let recovered = false;
+      let data = parse(this.storage.getItem(key));
+      let row = decode(data?.row);
+      if (!row) {
+        data = parse(this.storage.getItem(key + ":copy"));
+        row = decode(data?.row);
+        recovered = true;
+      }
+      if (row)
+        found.push({
+          key,
+          row,
+          at: Number.isSafeInteger(data.at) ? data.at : 0,
+        });
+      if (!row) this.notice = "有损坏的草稿已跳过，其他草稿仍可保存。";
+      else if (recovered) this.notice ||= "部分本机草稿已从备份恢复。";
+    }
+    return found.sort(
+      (a, b) =>
+        Number(!!b.row.submitted) - Number(!!a.row.submitted) ||
+        b.at - a.at ||
+        a.key.localeCompare(b.key),
+    );
+  }
+  load() {
+    if (this.disabled) return [];
+    const found = this.scan();
+    const raw = this.storage.getItem(this.legacy);
+    if (raw !== null) {
+      const rows = parse(raw);
+      let damaged = !Array.isArray(rows);
+      // Migrate only after verified login and opt-in. On a partial write,
+      // retries find the copies already made before retiring the old array.
+      if (Array.isArray(rows))
+        for (const candidate of rows) {
+          const row = decode(candidate);
+          if (!row) {
+            damaged = true;
+            continue;
+          }
+          if (!found.some((v) => same(v.row, row))) found.push(this.write(row));
+        }
+      if (damaged) {
+        this.notice = "旧版草稿部分损坏，已隔离无效内容。";
+        this.storage.setItem(this.legacy + ":damaged", raw);
+      }
+      if (this.storage.getItem(this.legacy) === raw)
+        this.storage.removeItem(this.legacy);
+    }
+    this.own.clear();
+    this.copies = [];
+    for (const value of found) {
+      const slot = draftSlot(value.row);
+      if (!this.own.has(slot)) this.own.set(slot, value);
+      else this.copies.push(value);
+    }
+    return [...this.own.values()].map((v) => v.row);
+  }
+  keepCopy(row: DraftRow) {
+    const slot = draftSlot(row);
+    const previous = this.own.get(slot);
+    if (previous) this.copies.push(previous);
+    this.own.delete(slot);
+  }
+  private retire(key: string) {
+    this.storage.removeItem(key + ":copy");
+    this.storage.removeItem(key);
+  }
+  discard(copy: SavedDraft) {
+    if (!this.copies.includes(copy)) return;
+    this.retire(copy.key);
+    this.refresh();
+  }
+  refresh() {
+    this.copies = this.scan().filter(
+      (v) => this.own.get(draftSlot(v.row))?.key !== v.key,
+    );
+  }
+  save(rows: DraftRow[]) {
+    if (this.disabled) return;
+    const missing = new Set(this.own.keys());
+    let changed = false;
+    let failure;
+    for (const source of rows) {
+      const row = decode(source);
+      if (!row) continue;
+      const slot = draftSlot(row);
+      missing.delete(slot);
+      const prior = this.own.get(slot);
+      if (prior && same(prior.row, row)) continue;
+      try {
+        const next = this.write(row);
+        this.own.set(slot, next);
+        if (prior) this.retire(prior.key);
+        changed = true;
+      } catch (e) {
+        failure = e;
+      }
+    }
+    // A project draft may have moved to a thread. Never drop the old slot
+    // while writing the new one failed.
+    if (failure) throw failure;
+    for (const slot of missing) {
+      this.retire(this.own.get(slot)!.key);
+      this.own.delete(slot);
+      changed = true;
+    }
+    if (changed) this.refresh();
+  }
+}

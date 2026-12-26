@@ -241,3 +241,35 @@
   margin: 0;
   accent-color: var(--accent);
 }
+
+.draftStatus,
+.draftError {
+  color: var(--warm);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.draftStatus:empty {
+  display: none;
+}
+.draftStatus summary {
+  cursor: pointer;
+}
+.draftStatus section {
+  padding: 10px;
+  background: var(--side);
+  color: var(--ink);
+  border-radius: 10px;
+  margin-top: 6px;
+}
+.draftStatus pre {
+  white-space: pre-wrap;
+  max-height: 110px;
+  overflow: auto;
+  font: inherit;
+  user-select: text;
+}
+.draftError button,
+.draftStatus button {
+  display: inline-flex;
+  color: var(--indigo);
+}

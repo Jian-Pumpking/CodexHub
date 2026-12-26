@@ -18,7 +18,11 @@ function quotaDetails(q: Snapshot | null | undefined): QuotaDetail[] {
   const details: QuotaDetail[] = [];
   for (const key of ["primary", "secondary"] as const) {
     const w = q?.[key];
-    if (typeof w?.usedPercent !== "number" || !Number.isFinite(w.usedPercent))
+    if (
+      typeof w?.usedPercent !== "number" ||
+      !Number.isFinite(w.usedPercent) ||
+      w.usedPercent < 0
+    )
       continue;
     details.push({
       label: windowLabel(
@@ -117,14 +121,27 @@ export class Usage {
   // A different window, a reset timestamp or a push alone cannot lift a denial.
   private exhausted: Snapshot = {};
   private periods: Snapshot = {};
-  // A push notification can contain a single window. Unspecified windows
-  // remain valid until an authoritative read replaces the snapshot.
+  // Both reads and pushes may report only one period. Keep the other
+  // periods and their observation times until there is evidence for each.
+  private observed = new Map<string, number>();
+  private carried = new Set<string>();
+  freshness: { at: number; carried: boolean }[] = [];
+  get partial() {
+    return this.freshness.some((w) => w.carried);
+  }
   private mergeWindows(base: Snapshot, patch: Snapshot): Snapshot {
     const merged = { ...base };
     for (const key of ["primary", "secondary"] as const) {
       const next = patch[key];
-      if (next && Number.isFinite(next.usedPercent))
-        merged[key] = { ...base[key], ...next };
+      if (next && Number.isFinite(next.usedPercent) && next.usedPercent! >= 0) {
+        const old = base[key];
+        merged[key] =
+          next.windowDurationMins &&
+          old?.windowDurationMins &&
+          next.windowDurationMins !== old.windowDurationMins
+            ? { ...next }
+            : { ...old, ...next };
+      }
     }
     const cap = patch.individualLimit;
     if (
@@ -210,7 +227,7 @@ export class Usage {
     if (fromRead && !alreadyConfirmed) this.confirmPeriods(q);
     if (this.progress && !fromRead && q)
       this.progress = this.mergeWindows(this.progress, q);
-    this.periods = this.mergeWindows(fromRead ? {} : this.periods, q ?? {});
+    this.periods = this.mergeWindows(this.periods, q ?? {});
     const incoming = quotaDetails(q);
     for (const key of ["primary", "secondary"] as const) {
       const w = this.periods[key];
@@ -225,6 +242,23 @@ export class Usage {
     if (q?.spendControlReached === true) this.spendBlocked = true;
     if (fromRead && q?.spendControlReached === false) this.spendBlocked = false;
     const windows = quotaDetails(this.periods);
+    this.freshness = [];
+    for (const key of ["primary", "secondary", "individualLimit"] as const) {
+      if (!quotaDetails({ [key]: this.periods[key] }).length) {
+        this.carried.delete(key);
+        this.observed.delete(key);
+        continue;
+      }
+      const sample = quotaDetails({ [key]: q?.[key] })[0];
+      if (sample && (!this.exhausted[key] || sample.remaining === 0)) {
+        this.observed.set(key, Date.now());
+        this.carried.delete(key);
+      } else if (fromRead) this.carried.add(key);
+      this.freshness.push({
+        at: this.observed.get(key) ?? 0,
+        carried: this.carried.has(key),
+      });
+    }
     const left = windows.length
       ? Math.min(...windows.map((w) => w.remaining))
       : undefined;
@@ -255,7 +289,7 @@ export class Usage {
       // snapshot may move its deadline earlier or remove it.
       if (fromRead) this.resetAt = undefined;
       if (resets.length) this.resetAt = Math.max(this.resetAt ?? 0, ...resets);
-      if (left === 0 || fromRead) this.details = windows;
+      this.details = windows;
     } else {
       this.resetAt = undefined;
       if (left !== undefined || fromRead) {

@@ -1240,6 +1240,7 @@ test("quota details show actual periods and an independent personal cap", () => 
   a.usage.update(
     {
       primary: { usedPercent: 10 },
+      secondary: { usedPercent: 5 },
       individualLimit: { limit: "unlimited", remainingPercent: 0 },
     },
     true,
@@ -1247,7 +1248,7 @@ test("quota details show actual periods and an independent personal cap", () => 
   );
   assert.deepEqual(
     a.usage.details.map((v) => v.label),
-    ["主要限额"],
+    ["5 小时", "每周"],
   );
   assert.equal(a.quota, 90);
 });
@@ -1480,7 +1481,9 @@ test("thread setup and each turn use actual model slugs, allowing switches on on
       ({
         "model/list": { data: [sampleModel("first"), sampleModel("next")] },
         "thread/start": setupThread("thread"),
-        "turn/start": { turn: { id: "running" } },
+        "turn/start": {
+          turn: { id: p.params.model === "next" ? "running-2" : "running" },
+        },
         "thread/list": { data: [] },
       })[p.method],
   );
@@ -1496,6 +1499,7 @@ test("thread setup and each turn use actual model slugs, allowing switches on on
   a.selectModel("next");
   a.chat.draft = "second";
   await a.send();
+  assert.equal(a.turn, "running-2");
   assert.equal(calls.filter((p) => p.method === "thread/start").length, 1);
   assert.equal(
     calls.find((p) => p.method === "thread/start").params.model,
@@ -1977,7 +1981,7 @@ function mockLive(a, identity = "a@example.test") {
         },
       }),
       "windowsSandbox/readiness": { status: "ready" },
-      "turn/start": { turn: { id: "run", status: "completed" } },
+      "turn/start": { turn: { id: "run-" + events.length, status: "completed" } },
       "thread/list": { data: [] },
     }[p.method];
     a.receive({ id: p.id, result });
@@ -2031,6 +2035,7 @@ test("switching permission reopens a loaded session under verified settings with
     await a.send();
     assert.equal(a.chat.id, "thread");
     assert.equal(a.chat.sendError, "");
+    assert.ok(!a.busy && !a.chat.pendingCheck);
   }
   assert.deepEqual(
     events.filter((e) => e[0] === "thread/resume").map((e) => e[1].sandbox),
@@ -2370,8 +2375,15 @@ test("a queued refresh updates first page without losing older IDs or rewinding 
   assert.equal(a.cursor, "three");
 });
 
-async function expireSubmission(a, thread) {
+async function expireSubmission(a, thread, before) {
   prepare(a, "once");
+  if (before) {
+    a.applyHistory(
+      { id: "thread", cwd: "D:/src" },
+      { id: "thread", cwd: "D:/src", turns: before },
+    );
+    a.chat.attached = true;
+  }
   const calls = replyOn(a, (p) =>
     p.method === "thread/read"
       ? { thread }
@@ -2464,7 +2476,7 @@ test("idle cleanup evicts completed used sessions but keeps unsent drafts", () =
   assert.ok([...a.cache.values()].some((c) => c.draft === "keep"));
 });
 test("disconnect after acceptance requires the original turn, then removes only the completed prompt", async () => {
-  for (const next of ["", "next draft"]) {
+  for (const next of ["", "next draft", "original"]) {
     const a = account();
     prepare(a, "original");
     replyOn(a, () => ({ turn: { id: "sent", status: "inProgress" } }));
@@ -2614,6 +2626,10 @@ test("draft storage is opt-in, owner-scoped, and restores pending turn locks wit
   const original = globalThis.localStorage;
   const map = new Map();
   globalThis.localStorage = {
+    get length() {
+      return map.size;
+    },
+    key: (i) => [...map.keys()][i] ?? null,
     getItem: (k) => map.get(k) ?? null,
     setItem: (k, v) => map.set(k, v),
     removeItem: (k) => map.delete(k),
@@ -2677,4 +2693,277 @@ test("the same ID under another project cannot unlock a pending submission", asy
   thread.cwd = "D:/other";
   await a.reviewSubmission();
   assert.ok(a.sendBlocked && !a.chat.pendingCheck.idle);
+});
+
+function fakeStorage() {
+  const map = new Map();
+  return {
+    map,
+    get length() {
+      return map.size;
+    },
+    key(i) {
+      return [...map.keys()][i] ?? null;
+    },
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  };
+}
+const { DraftStore } = await import("../src/drafts.ts");
+const saved = (draft, id = "thread") => ({ id, dir: "D:/src", draft });
+
+test("two windows preserve disjoint drafts and both versions of overlapping edits", () => {
+  const storage = fakeStorage();
+  const a = new DraftStore(storage, "owner"),
+    b = new DraftStore(storage, "owner");
+  a.load();
+  b.load();
+  a.save([saved("a")]);
+  b.save([saved("b", "second")]);
+  assert.deepEqual(
+    new DraftStore(storage, "owner")
+      .load()
+      .map((x) => x.draft)
+      .sort(),
+    ["a", "b"],
+  );
+  a.load();
+  b.load();
+  a.save([saved("edit-1"), saved("b", "second")]);
+  b.save([saved("edit-2"), saved("b", "second")]);
+  const c = new DraftStore(storage, "owner");
+  const loaded = c.load();
+  assert.equal(c.copies.length, 1);
+  assert.deepEqual([...loaded, c.copies[0].row].map((x) => x.draft).sort(), [
+    "b",
+    "edit-1",
+    "edit-2",
+  ]);
+  c.discard(c.copies[0]);
+  assert.equal(c.copies.length, 0);
+  assert.equal(new DraftStore(storage, "owner").load().length, 2);
+  c.clear();
+  b.save([saved("stale window")]);
+  assert.equal(new DraftStore(storage, "owner").load().length, 0);
+});
+test("a malformed array or individual record cannot disable later saves; mirrors are independent", () => {
+  const storage = fakeStorage();
+  storage.setItem("hubDraft17:owner", "[");
+  const a = new DraftStore(storage, "owner");
+  assert.deepEqual(a.load(), []);
+  assert.match(a.notice, /损坏/);
+  a.save([saved("written"), saved("other", "other")]);
+  const keys = [...storage.map.keys()].filter(
+    (k) => k.startsWith("hubDraft18:") && !k.endsWith(":copy"),
+  );
+  assert.equal(keys.length, 2);
+  storage.setItem(keys[0], "{");
+  const b = new DraftStore(storage, "owner");
+  assert.equal(b.load().length, 2);
+  assert.match(b.notice, /备份/);
+  storage.setItem(keys[0] + ":copy", "[");
+  assert.deepEqual(b.load(), [saved("other", "other")]);
+  b.save([saved("new"), saved("other", "other")]);
+  assert.equal(new DraftStore(storage, "owner").load().length, 2);
+  b.clear();
+  assert.deepEqual([...storage.map.keys()], ["hubDraftOff18:owner"]);
+});
+test("legacy opt-in drafts migrate without restoring permissions or arbitrary fields", () => {
+  const storage = fakeStorage();
+  storage.setItem(
+    "hubDraft17:owner",
+    JSON.stringify([
+      { ...saved("ok"), writable: true, password: "irrelevant" },
+      {},
+    ]),
+  );
+  const a = new DraftStore(storage, "owner");
+  assert.deepEqual(a.load(), [saved("ok")]);
+  assert.equal(storage.getItem("hubDraft17:owner"), null);
+  assert.match(a.notice, /损坏/);
+  assert.deepEqual(a.load(), [saved("ok")]);
+  a.save([]);
+  assert.deepEqual(a.load(), []);
+});
+test("failed replacement writes keep the old revision, retry saves the new one", () => {
+  const storage = fakeStorage(),
+    a = new DraftStore(storage, "owner");
+  a.save([saved("old")]);
+  const set = storage.setItem;
+  storage.setItem = (k, v) => {
+    if (k.endsWith(":copy")) throw Error("storage full");
+    set(k, v);
+  };
+  assert.throws(() => a.save([saved("new", "moved")]));
+  assert.deepEqual(new DraftStore(storage, "owner").load(), [saved("old")]);
+  storage.setItem = set;
+  a.save([saved("new", "moved")]);
+  assert.deepEqual(new DraftStore(storage, "owner").load(), [
+    saved("new", "moved"),
+  ]);
+});
+test("a failure for one account does not interrupt other drafts or the acceptance checkpoint", async () => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storage = fakeStorage();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  try {
+    const a = account("a"),
+      b = account("b");
+    for (const v of [a, b]) {
+      v.profile.ownerHash = v.key;
+      v.profile.saveDrafts = true;
+      v.restoreLocalDrafts();
+      prepare(v, "continue");
+      v.chat.boundary = { count: 1, last: "before" };
+    }
+    const set = storage.setItem;
+    storage.setItem = (k, v) => {
+      if (k.startsWith("hubDraft18:a:")) throw Error();
+      set(k, v);
+    };
+    assert.equal(a.saveDrafts(), false);
+    assert.match(a.draftError, /保存失败/);
+    assert.equal(b.saveDrafts(), true);
+    let during;
+    replyOn(b, (p) => {
+      if (p.method === "turn/start") {
+        during = new DraftStore(storage, "b").load()[0];
+        return { turn: { id: "new", status: "inProgress" } };
+      }
+      return { data: [] };
+    });
+    await b.send();
+    assert.equal(during.submitted, "continue");
+    assert.deepEqual(during.boundary, { count: 1, last: "before" });
+    assert.equal(during.turnId, undefined);
+    assert.equal(new DraftStore(storage, "b").load()[0].turnId, "new");
+    notify(b, "turn/completed", { turn: { id: "new", status: "completed" } });
+    assert.deepEqual(new DraftStore(storage, "b").load(), []);
+    storage.setItem = set;
+    assert.equal(a.saveDrafts(), true);
+    assert.equal(a.draftError, "");
+  } finally {
+    if (prior) Object.defineProperty(globalThis, "localStorage", prior);
+    else delete globalThis.localStorage;
+  }
+});
+test("positive weekly quota and personal cap survive sparse reads and retain observation times", async () => {
+  const { available } = await import("../src/client.ts");
+  const a = account();
+  a.usage.update(
+    {
+      primary: { usedPercent: 25 },
+      secondary: { usedPercent: 98, windowDurationMins: 10080 },
+      individualLimit: { limit: "limited", remainingPercent: 7 },
+    },
+    true,
+    true,
+  );
+  const time = a.usage.freshness[1].at;
+  replyOn(a, () => ({
+    rateLimits: { primary: { usedPercent: 26 }, secondary: null },
+  }));
+  await a.refreshQuota();
+  assert.equal(a.quota, 2);
+  assert.deepEqual(
+    a.usage.freshness.map((x) => x.carried),
+    [false, true, true],
+  );
+  assert.equal(a.usage.freshness[1].at, time);
+  assert.equal(available(a), false);
+  a.usage.update({ secondary: { usedPercent: 15 } });
+  assert.equal(a.quota, 7);
+  assert.equal(a.usage.partial, true);
+  a.usage.update({ individualLimit: { limit: "unlimited" } });
+  assert.equal(a.quota, 74);
+  assert.equal(available(a), true);
+});
+
+test("after timeout a repeated prompt needs exactly one new matching turn beyond the known history", async () => {
+  const turn = (id) => ({
+    id,
+    status: "completed",
+    items: [{ type: "userMessage", content: [{ type: "text", text: "once" }] }],
+  });
+  const old = turn("old"),
+    fresh = turn("fresh");
+  for (const [turns, completed] of [
+    [[old], false],
+    [[turn("different"), fresh], false],
+    [[old, old], false],
+    [[old, turn("intervening"), fresh], false],
+    [[old, { ...fresh, items: [...fresh.items, ...fresh.items] }], false],
+    [[old, fresh], true],
+  ]) {
+    const a = account();
+    await expireSubmission(
+      a,
+      {
+        id: "thread",
+        cwd: "D:/src",
+        status: { type: "idle" },
+        turns,
+      },
+      [old],
+    );
+    notify(a, "turn/completed", { turn: old });
+    assert.ok(a.chat.pendingCheck.idle);
+    assert.equal(
+      a.chat.pendingCheck.note.includes("已找到完成记录"),
+      completed,
+    );
+    await a.reviewSubmission();
+    assert.equal(a.chat.draft, completed ? "" : "once");
+  }
+});
+test("an old pending record with no baseline cannot consume a matching prompt", async () => {
+  const a = account();
+  await expireSubmission(a, {
+    id: "thread",
+    cwd: "D:/src",
+    status: { type: "idle" },
+    turns: [
+      {
+        id: "old",
+        status: "completed",
+        items: [
+          { type: "userMessage", content: [{ type: "text", text: "once" }] },
+        ],
+      },
+    ],
+  });
+  assert.doesNotMatch(a.chat.pendingCheck.note, /已找到完成记录/);
+  await a.reviewSubmission();
+  assert.equal(a.chat.draft, "once");
+});
+
+test("a sparse resume does not make a historical completion look like a new turn", async () => {
+  const a = account();
+  const entry = { id: "thread", cwd: "D:/src" };
+  a.applyHistory(entry, {
+    ...entry,
+    turns: [
+      { id: "older", status: "completed" },
+      { id: "old", status: "completed" },
+    ],
+  });
+  a.chat.draft = "once";
+  replyOn(a, (p) => {
+    if (p.method === "thread/resume") return setupThread("thread");
+    if (p.method === "turn/start") {
+      notify(a, "turn/started", { turn: { id: "old" } });
+      notify(a, "turn/completed", {
+        turn: { id: "older", status: "completed" },
+      });
+      return { turn: { id: "current" } };
+    }
+    return { data: [] };
+  });
+  await a.send();
+  assert.equal(a.turn, "current");
+  assert.ok(a.busy);
 });

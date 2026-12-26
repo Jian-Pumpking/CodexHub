@@ -280,7 +280,7 @@ export function AccountCenter({
   if (sort !== "默认顺序")
     shown.sort((a, b) => {
       const score = (v: Account) =>
-        v.ready && !v.quotaError && v.quota !== undefined
+        v.ready && !v.quotaError && !v.usage.partial && v.quota !== undefined
           ? sort === "剩余额度从高到低"
             ? -v.quota
             : v.quota
@@ -403,7 +403,11 @@ export function AccountCenter({
             {card(v, all.indexOf(v))}
             {v.ready && !!v.lastQuotaSuccess && (
               <small className="quotaTime">
-                {v.quotaError ? "上次成功查询" : "额度查询于"}{" "}
+                {v.usage.partial
+                  ? "部分周期未更新 · 查询于"
+                  : v.quotaError
+                    ? "上次成功查询"
+                    : "额度查询于"}{" "}
                 {new Date(v.lastQuotaSuccess).toLocaleString("zh-CN", {
                   hour12: false,
                 })}

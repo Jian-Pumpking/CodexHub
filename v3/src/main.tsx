@@ -94,13 +94,73 @@ function setPreference(key: string, value: string) {
   }
 }
 function flushDrafts() {
-  try {
-    for (const v of accounts.values()) v.saveDrafts();
-    return true;
-  } catch {
-    config.warning = "草稿保存失败，请检查可用空间。退出前请先复制草稿。";
-    return false;
-  }
+  let ok = true;
+  for (const v of accounts.values()) if (!v.saveDrafts()) ok = false;
+  return ok;
+}
+function DraftStatus({ account: v }: { account: Account }) {
+  if (!v.profile.saveDrafts) return null;
+  return (
+    <div className="draftStatus">
+      {v.draftError && (
+        <div role="alert">
+          {v.draftError}
+          <button
+            onClick={() => {
+              v.saveDrafts();
+              changed();
+            }}
+          >
+            重试保存
+          </button>
+        </div>
+      )}
+      {v.draftNotice && <div>{v.draftNotice}</div>}
+      {v.draftCopies.length > 0 && (
+        <details>
+          <summary>本机其他窗口的草稿 · {v.draftCopies.length} 份</summary>
+          <p>这些版本不会自动覆盖当前输入。请核对内容和任务状态。</p>
+          {v.draftCopies.map((item) => (
+            <section key={item.key}>
+              <b>
+                {base(item.row.dir) || "未选项目"} ·{" "}
+                {item.row.id?.slice(-6) || "新会话"} ·{" "}
+                {new Date(item.at).toLocaleString("zh-CN")}
+              </b>
+              {item.row.submitted && (
+                <>
+                  <div>任务结果未确认，请先核对原会话</div>
+                  <pre>{item.row.submitted}</pre>
+                </>
+              )}
+              {item.row.draft && <pre>{item.row.draft}</pre>}
+              <button
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      item.row.draft || item.row.submitted!,
+                    );
+                  } catch {
+                    alert("请手动选中内容复制。");
+                  }
+                }}
+              >
+                复制{item.row.draft ? "草稿" : "提问"}
+              </button>
+              <button
+                onClick={() => {
+                  if (confirm("仅删除此本机副本？其他窗口仍可能正在编辑。"))
+                    v.discardCopy(item);
+                }}
+              >
+                删除副本
+              </button>
+            </section>
+          ))}
+        </details>
+      )}
+    </div>
+  );
 }
 const profiles = config.rows;
 function save() {
@@ -213,7 +273,10 @@ function QuotaDetails({ account: v }: { account: Account }) {
           key={i}
           className={"quotaRow" + (w.remaining === 0 ? " depleted" : "")}
         >
-          <span>{w.label}</span>
+          <span title={"更新于 " + resetTime(v.usage.freshness[i]?.at / 1000)}>
+            {w.label}
+            {v.usage.freshness[i]?.carried && " · 上次"}
+          </span>
           <progress
             aria-label={w.label + "剩余额度"}
             value={w.remaining}
@@ -225,6 +288,11 @@ function QuotaDetails({ account: v }: { account: Account }) {
           </small>
         </div>
       ))}
+      {v.usage.partial && (
+        <small className="quotaHelp">
+          查询未返回全部周期，标有“上次”的额度来自此前记录，暂不推荐此账号。
+        </small>
+      )}
       {(v.quotaBlocked || v.quotaError) && (
         <small role="status" className="quotaHelp">
           {v.quotaBlocked ? "暂不可发送新任务。" : ""}
@@ -503,7 +571,8 @@ function App() {
       if (timer === undefined)
         timer = window.setTimeout(() => {
           timer = undefined;
-          if (!flushDrafts()) update((n) => n + 1);
+          const wasFailed = [...accounts.values()].some((v) => !!v.draftError);
+          if (!flushDrafts() || wasFailed) update((n) => n + 1);
         }, 400);
     };
     const win = getCurrentWindow();
@@ -527,6 +596,10 @@ function App() {
       }
     };
     updates.addEventListener("task-finished", finished);
+    const onStorage = (e: StorageEvent) => {
+      for (const v of accounts.values()) v.syncDrafts(e.key);
+    };
+    window.addEventListener("storage", onStorage);
     window.addEventListener("pagehide", flushDrafts);
     const unlisten = win.onCloseRequested(async (e) => {
       e.preventDefault();
@@ -551,6 +624,7 @@ function App() {
       updates.removeEventListener("update", render);
       clearTimeout(timer);
       updates.removeEventListener("task-finished", finished);
+      window.removeEventListener("storage", onStorage);
       window.removeEventListener("pagehide", flushDrafts);
       void unlisten.then((fn) => fn());
     };
@@ -756,7 +830,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 17</span>
+        <span className="alpha">Alpha 18</span>
         <div className="grow" />
         <button
           title="查看并导出当前账号的续聊日志"
@@ -1397,6 +1471,30 @@ function App() {
               </button>
             )}
             <QuotaNotice account={a} limits={limits} enter={enter} />
+            {a.draftError && (
+              <div className="draftError" role="alert">
+                {a.draftError}
+                <button
+                  onClick={() => {
+                    a.saveDrafts();
+                    changed();
+                  }}
+                >
+                  重试保存
+                </button>
+              </div>
+            )}
+            {a.usage.partial && (
+              <div className="draftError">
+                部分额度沿用上次记录
+                <button
+                  disabled={a.quotaChecking}
+                  onClick={() => void a.refreshQuota()}
+                >
+                  刷新额度
+                </button>
+              </div>
+            )}
             {a.quotaError && (
               <div className="quotaAlert" role="status">
                 <span>{a.quotaError}</span>
@@ -1592,6 +1690,14 @@ function App() {
                 </button>
               )}
               <span>
+                {a.profile.saveDrafts && !a.draftError && (
+                  <>
+                    {a.draftCopies.length
+                      ? "有其他草稿 · 见账号管理"
+                      : "本机自动保存"}{" "}
+                    ·{" "}
+                  </>
+                )}
                 {a.turn
                   ? "当前任务进行中 · 草稿不会自动发送"
                   : "Enter 发送 · Shift + Enter 换行"}
@@ -1744,8 +1850,8 @@ function App() {
                               )
                                 return;
                               try {
-                                if (!enabled) v.clearDrafts();
-                                v.profile.saveDrafts = enabled;
+                                if (enabled) v.enableDrafts();
+                                else v.clearDrafts();
                                 save();
                                 flushDrafts();
                                 changed();
@@ -1757,6 +1863,7 @@ function App() {
                           在本机自动保存草稿
                         </label>
                       )}
+                      {v.ready && <DraftStatus account={v} />}
                     </>
                   )}
                 />

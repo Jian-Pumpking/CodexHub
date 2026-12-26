@@ -1,10 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import {
+  DraftStore,
+  draftSlot,
+  type DraftRow,
+  type HistoryBoundary,
+  type SavedDraft,
+} from "./drafts.ts";
 import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes } from "./monitor.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
 import { ownerHash } from "./profiles.ts";
+import { normalize, sameProject } from "./projects.ts";
+export { sameProject } from "./projects.ts";
 export type Profile = {
   ownerHash?: string;
   saveDrafts?: boolean;
@@ -38,6 +47,7 @@ export function available(a: Account) {
     !a.approval.length &&
     !a.sendBlocked &&
     !a.quotaError &&
+    !a.usage.partial &&
     (a.quota ?? 0) > 0
   );
 }
@@ -133,15 +143,6 @@ export function parseModel(raw: Packet): Model | undefined {
     isDefault: raw.isDefault === true,
   };
 }
-const normalize = (path: string) =>
-  path
-    .replace(/^\\\\\?\\/, "")
-    .replaceAll("/", "\\")
-    .replace(/\\+$/, "")
-    .toLowerCase();
-export function sameProject(left: string, right: string) {
-  return normalize(left) === normalize(right);
-}
 function historyKey(e: Entry) {
   const label = (e.name || e.preview || "").replace(/^副本 · /, "").trim();
   return label && JSON.stringify([normalize(e.cwd || ""), label]);
@@ -156,8 +157,66 @@ export function relatedEntry(t: Entry, c: Conversation) {
       title(t).replace(/^副本 · /, "") === c.name.replace(/^副本 · /, ""))
   );
 }
+function historyBoundary(
+  turns: Packet[] | undefined,
+): HistoryBoundary | undefined {
+  if (!Array.isArray(turns)) return;
+  const last = turns.at(-1)?.id;
+  if (!turns.length) return { count: 0, last: "" };
+  if (typeof last === "string" && last) return { count: turns.length, last };
+}
+
+function newMatchingTurn(
+  turns: Packet[],
+  before: HistoryBoundary | undefined,
+  text: string,
+) {
+  if (
+    !before ||
+    turns.length !== before.count + 1 ||
+    (before.count && turns[before.count - 1]?.id !== before.last)
+  )
+    return;
+  const last = turns.at(-1)!;
+  if (!last?.id || turns.slice(0, -1).some((t) => t.id === last.id)) return;
+  const prompts = last.items?.filter(
+    (item: Packet) => item.type === "userMessage",
+  );
+  const content = prompts?.[0]?.content;
+  if (
+    prompts?.length === 1 &&
+    content?.length === 1 &&
+    content[0]?.type === "text" &&
+    content[0].text === text
+  )
+    return last;
+}
+
 export class Conversation {
+  boundary?: HistoryBoundary;
+  // Sparse resumes may omit history. Still reject delayed notifications for
+  // turns observed before the current submission.
+  previousTurns = new Set<string>();
+  rememberTurns(turns?: Packet[]) {
+    if (!Array.isArray(turns)) return;
+    this.previousTurns = new Set(
+      turns
+        .slice(-64)
+        .map((t) => t?.id)
+        .filter(Boolean),
+    );
+  }
+  seenTurn(id: string) {
+    return (
+      !!id &&
+      (this.previousTurns.has(id) ||
+        this.boundary?.last === id ||
+        this.task?.id === id)
+    );
+  }
   pendingCheck?: {
+    boundary?: HistoryBoundary;
+    returned?: boolean;
     turnId?: string;
     request: number;
     checking: boolean;
@@ -543,68 +602,128 @@ export class Account {
     return !!this.chat.draft || [...this.cache.values()].some((c) => c.draft);
   }
   private restoredDrafts = false;
-  private lastSavedDrafts = "";
-  private get draftKey() {
-    return "hubDraft17:" + this.profile.ownerHash;
+  private drafts?: DraftStore;
+  draftError = "";
+  get draftNotice() {
+    return this.drafts?.notice || "";
+  }
+  get draftCopies() {
+    return this.drafts?.copies ?? [];
+  }
+  discardCopy(copy: SavedDraft) {
+    try {
+      this.drafts?.discard(copy);
+    } catch {
+      this.draftError = "无法删除本机副本，请检查存储。";
+    }
+    changed();
+  }
+  private draftStore() {
+    return (this.drafts ??= new DraftStore(
+      localStorage,
+      this.profile.ownerHash!,
+    ));
   }
   clearDrafts() {
-    if (this.profile.ownerHash) localStorage.removeItem(this.draftKey);
-    this.lastSavedDrafts = "";
+    if (this.profile.ownerHash) this.draftStore().clear();
+    this.profile.saveDrafts = false;
+    this.draftError = "";
+    this.restoredDrafts = false;
+  }
+  enableDrafts() {
+    if (!this.ready || !this.profile.ownerHash) return;
+    this.draftStore().enable();
+    this.profile.saveDrafts = true;
+    this.saveDrafts();
+  }
+  syncDrafts(key: string | null) {
+    if (!this.profile.saveDrafts || !this.drafts?.matches(key)) return;
+    try {
+      if (this.drafts.disabled) {
+        this.profile.saveDrafts = false;
+        this.drafts = undefined;
+        this.draftError = "";
+        this.restoredDrafts = false;
+      } else this.drafts.refresh();
+    } catch {
+      this.draftError = "无法同步本机草稿，请重试。";
+    }
+    changed();
   }
   saveDrafts() {
-    if (
-      !this.profile.saveDrafts ||
-      !this.profile.ownerHash ||
-      !this.restoredDrafts
-    )
-      return;
-    const rows = [];
-    for (const c of new Set([this.chat, ...this.cache.values()])) {
-      const pending =
-        c.pendingCheck ??
-        (this.chat === c && this.submitted
-          ? { text: this.submitted.text, turnId: this.turn || undefined }
-          : undefined);
-      if (!c.draft && !pending) continue;
-      rows.push({
-        id: c.id,
-        dir: c.dir,
-        draft: c.draft,
-        submitted: pending?.text,
-        turnId: pending?.turnId,
-      });
+    if (!this.profile.saveDrafts || !this.profile.ownerHash) return true;
+    try {
+      if (!this.restoredDrafts && this.ready) this.restoreLocalDrafts();
+      if (!this.restoredDrafts) return !this.draftError;
+      const rows: DraftRow[] = [];
+      for (const c of new Set([this.chat, ...this.cache.values()])) {
+        const pending =
+          c.pendingCheck ??
+          (this.chat === c && this.submitted
+            ? {
+                text: this.submitted.text,
+                turnId: this.turn || undefined,
+                boundary: c.boundary,
+                returned: false,
+              }
+            : undefined);
+        if (!c.draft && !pending) continue;
+        rows.push({
+          id: c.id,
+          dir: c.dir,
+          draft: c.draft,
+          submitted: pending?.text,
+          turnId: pending?.turnId,
+          boundary: pending?.boundary,
+          returned: pending?.returned,
+        });
+      }
+      this.draftStore().save(rows);
+      this.draftError = "";
+      return true;
+    } catch {
+      this.draftError = "本机草稿保存失败，请检查可用空间。退出前请复制草稿。";
+      return false;
     }
-    const data = JSON.stringify(rows);
-    if (data === this.lastSavedDrafts) return;
-    if (rows.length) localStorage.setItem(this.draftKey, data);
-    else localStorage.removeItem(this.draftKey);
-    this.lastSavedDrafts = data;
   }
   private restoreLocalDrafts() {
-    if (this.restoredDrafts || !this.profile.ownerHash) return;
-    this.restoredDrafts = true;
-    if (!this.profile.saveDrafts) return;
+    if (
+      this.restoredDrafts ||
+      !this.profile.ownerHash ||
+      !this.profile.saveDrafts
+    )
+      return;
     try {
-      const rows = JSON.parse(localStorage.getItem(this.draftKey) ?? "[]");
-      if (!Array.isArray(rows)) throw Error();
-      for (const row of rows) {
-        if (
-          !row ||
-          typeof row.id !== "string" ||
-          typeof row.draft !== "string" ||
-          typeof row.dir !== "string" ||
-          row.id.startsWith("new:")
-        )
-          continue;
-        const key = row.id || "new:" + normalize(row.dir);
+      const store = this.draftStore();
+      if (store.disabled) {
+        this.profile.saveDrafts = false;
+        return;
+      }
+      for (const row of store.load()) {
+        const key = draftSlot(row);
         const c = this.cache.get(key) ?? new Conversation(row.dir);
+        if (
+          c.pendingCheck ||
+          (c === this.chat && this.submitted) ||
+          (c.draft && c.draft !== row.draft)
+        ) {
+          store.keepCopy(row);
+          if (
+            !row.submitted ||
+            c.pendingCheck ||
+            (c === this.chat && this.submitted)
+          )
+            continue;
+        }
         c.id = row.id;
         if (!c.draft) c.draft = row.draft;
-        if (c.id && typeof row.submitted === "string" && row.submitted) {
+        if (c.id && row.submitted) {
           c.pendingCheck = {
             request: -1,
             text: row.submitted,
-            turnId: typeof row.turnId === "string" ? row.turnId : undefined,
+            turnId: row.turnId,
+            boundary: row.boundary,
+            returned: row.returned,
             checking: false,
             idle: false,
             note: "上次任务结果未确认，请核对原会话。",
@@ -612,9 +731,10 @@ export class Account {
         }
         this.cache.set(key, c);
       }
+      this.restoredDrafts = true;
+      this.draftError = "";
     } catch {
-      this.error = "本机草稿读取失败，请检查存储是否可用。";
-      this.restoredDrafts = false;
+      this.draftError = "本机草稿读取失败，请检查存储后重试。";
     }
   }
   private write(data: Packet) {
@@ -699,6 +819,8 @@ export class Account {
       if ((this.turn || !this.turnError) && !this.chat.pendingCheck) {
         this.chat.pendingCheck = {
           turnId: this.turn || undefined,
+          boundary: this.chat.boundary,
+          returned: !this.chat.draft,
           request: -1,
           checking: false,
           idle: false,
@@ -709,6 +831,8 @@ export class Account {
       const failure = this.turnError
         ? explain(this.turnError).message
         : "连接中断，任务状态未知。请先检查历史，避免重复发送。";
+      if (this.chat.pendingCheck && !this.chat.draft)
+        this.chat.pendingCheck.returned = true;
       this.markFailed(failure, this.turn);
     }
     this.epoch = "";
@@ -744,6 +868,7 @@ export class Account {
     }
     for (const call of this.calls.values()) call.reject(Error("已断开"));
     this.calls.clear();
+    this.saveDrafts();
     changed();
     return invoke("disconnect", { key: this.key, epoch }).catch(() => {});
   }
@@ -1102,6 +1227,8 @@ export class Account {
     c.attached = false;
     c.writable = false;
     c.messages = [];
+    c.rememberTurns(thread.turns);
+    c.boundary = historyBoundary(thread.turns);
     const last = thread.turns?.at(-1);
     if (c.task && (last?.id !== c.task.id || last.status !== c.task.outcome))
       c.task = undefined;
@@ -1186,7 +1313,7 @@ export class Account {
       const last = thread.turns.at(-1);
       const known = state.turnId
         ? thread.turns.find((t: Packet) => t.id === state.turnId)
-        : undefined;
+        : newMatchingTurn(thread.turns, state.boundary, state.text);
       if (
         thread.status?.type === "active" ||
         thread.turns.some((t: Packet) => t.status === "inProgress") ||
@@ -1210,9 +1337,9 @@ export class Account {
               (x: Packet) => x.type === "text" && x.text === state.text,
             ),
         );
-        const completed = known
-          ? known.status === "completed"
-          : same && last.status === "completed";
+        // Repeated prompts (especially “继续”) are common. An old matching
+        // message alone cannot establish that this request was accepted.
+        const completed = known?.status === "completed";
         if (review) {
           const entry = this.list.find((t) => t.id === c.id) ?? {
             id: c.id,
@@ -1221,7 +1348,8 @@ export class Account {
             updatedAt: 0,
           };
           this.applyHistory(entry, thread);
-          if (completed && c.draft === state.text) c.draft = "";
+          if (completed && state.returned && c.draft === state.text)
+            c.draft = "";
           else if (!completed && !c.draft) c.draft = state.text;
           c.pendingCheck = undefined;
           this.submitted =
@@ -1231,6 +1359,7 @@ export class Account {
               undefined;
           this.busy = false;
           this.error = "";
+          this.saveDrafts();
           void this.refresh();
           return;
         }
@@ -1238,7 +1367,7 @@ export class Account {
         state.note = completed
           ? "已找到完成记录，查看历史后不会重新填入原提问。"
           : same
-            ? "最近一轮包含相同提问，可能已执行。请查看历史，避免重复提交。"
+            ? "有相同提问，但无法确认是本次发送。将保留草稿，请核对历史后再决定。"
             : "未发现运行中的任务，仍需检查历史确认是否已执行。";
       } else state.note = "服务尚未确认空闲，请稍后重新核对。";
     } catch {
@@ -1416,6 +1545,11 @@ export class Account {
           // A native client may have added turns while Hub was away.
           c.task = undefined;
         }
+        if (freshThread || copy || r.thread.turns?.length)
+          c.rememberTurns(r.thread.turns ?? []);
+        c.boundary =
+          historyBoundary(r.thread.turns) ??
+          (freshThread ? { count: 0, last: "" } : undefined);
         c.id = id;
         c.savedModel = r.model ?? c.savedModel;
         c.savedEffort = r.reasoningEffort ?? c.savedEffort;
@@ -1438,6 +1572,7 @@ export class Account {
       pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
+      this.saveDrafts();
       changed();
       const r = await this.rpc("turn/start", {
         threadId: c.id,
@@ -1446,7 +1581,8 @@ export class Account {
         ...(c.effort ? { effort: c.effort } : {}),
       });
       if (this.epoch !== epoch || this.submitted !== pending) return;
-      if (!r.turn?.id) throw Error("未收到运行标识");
+      if (!r.turn?.id || (!this.turn && c.seenTurn(r.turn.id)))
+        throw Error("未收到运行标识");
       if (this.turn && this.turn !== r.turn.id) return;
       this.beginTurn(r.turn.id);
       if (c.model) c.savedModel = c.model;
@@ -1470,6 +1606,7 @@ export class Account {
           (e instanceof Error && e.message === "未收到运行标识"))
       ) {
         c.pendingCheck = {
+          boundary: c.boundary,
           request: e instanceof ReplyTimeout ? e.request : -1,
           checking: false,
           idle: false,
@@ -1504,6 +1641,7 @@ export class Account {
         }
       }
     } finally {
+      this.saveDrafts();
       changed();
     }
   }
@@ -1521,6 +1659,7 @@ export class Account {
       task.snapshot(this.earlyUsage.tokenUsage);
     this.earlyPlan = this.earlyUsage = undefined;
     this.chat.task = task;
+    this.saveDrafts();
   }
   private markFailed(message: string, turnId?: string) {
     const c = this.chat,
@@ -1555,6 +1694,11 @@ export class Account {
     this.turn = this.doing = "";
     this.busy = false;
     this.clearApprovals();
+    if (c.boundary) c.boundary = { count: c.boundary.count + 1, last: turn.id };
+    c.previousTurns.add(turn.id);
+    if (c.previousTurns.size > 64)
+      c.previousTurns.delete(c.previousTurns.values().next().value!);
+    this.saveDrafts();
     this.unread = true;
     updates.dispatchEvent(
       new CustomEvent("task-finished", {
@@ -1629,6 +1773,7 @@ export class Account {
         m.result?.turn?.id
       ) {
         const late = m.result.turn;
+        if (c.seenTurn(late.id)) return;
         this.beginTurn(late.id);
         if (Object.hasOwn(outcomes, late.status)) this.finish(late);
         changed();
@@ -1706,7 +1851,7 @@ export class Account {
         ].includes(m.method) &&
         running &&
         p.threadId === c.id &&
-        (!this.turn || p.turnId === this.turn)
+        (this.turn ? p.turnId === this.turn : !c.seenTurn(p.turnId))
       ) {
         if (this.approval.some((item) => item.id === m.id)) return;
         this.approval.push(m);
@@ -1724,7 +1869,7 @@ export class Account {
       !this.turn &&
       p.threadId === c.id &&
       p.turnId &&
-      p.turnId !== c.task?.id
+      !c.seenTurn(p.turnId)
     ) {
       // Notifications can race the turn/start reply. Hold just the latest
       // snapshots until the server confirms which turn belongs to this send.
@@ -1755,7 +1900,7 @@ export class Account {
     if (!running || !c.id || c.id !== p.threadId) return;
     const turn = p.turnId || p.turn?.id;
     if (this.turn && turn && this.turn !== turn) return;
-    if (!this.turn && turn && c.task?.id === turn) return;
+    if (!this.turn && turn && c.seenTurn(turn)) return;
     switch (m.method) {
       case "error":
         if (p.willRetry) {
