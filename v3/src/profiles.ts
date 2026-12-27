@@ -19,6 +19,8 @@ function decode(raw: string | null): Profile[] | undefined {
         ) ||
         keys.has(row.key) ||
         (row.saveDrafts !== undefined && typeof row.saveDrafts !== "boolean") ||
+        (row.encryptDrafts !== undefined &&
+          typeof row.encryptDrafts !== "boolean") ||
         ![row.group, row.note, row.tags].every(
           (x) => x === undefined || typeof x === "string",
         ) ||

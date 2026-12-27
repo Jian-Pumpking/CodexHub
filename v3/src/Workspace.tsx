@@ -924,7 +924,9 @@ export function Workspace({
                 <>
                   {a.draftCopies.length
                     ? "有其他草稿 · 见账号管理"
-                    : "本机自动保存"}{" "}
+                    : a.profile.encryptDrafts
+                      ? "本机加密保存"
+                      : "本机自动保存"}{" "}
                   ·{" "}
                 </>
               )}

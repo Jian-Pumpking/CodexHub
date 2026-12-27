@@ -469,8 +469,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "codex-hub"
-version = "3.0.0-alpha.19"
+version = "3.0.0-alpha.20"
 dependencies = [
+ "base64 0.23.1",
  "rfd",
  "serde_json",
  "tauri",

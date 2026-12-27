@@ -1,6 +1,6 @@
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, useRef } from "react";
+import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import {
@@ -28,6 +28,8 @@ import {
   MessagesSquare,
   LoaderCircle,
   Columns2,
+  ListChecks,
+  ChartNoAxesCombined,
 } from "lucide-react";
 import {
   Account,
@@ -56,6 +58,7 @@ import { Workspace, Logo, colors, letter } from "./Workspace";
 import { ProjectLinks, choosePair } from "./projects";
 
 import { loadProfiles, storeProfiles, ownerHash, preference } from "./profiles";
+const ActivityCenter = lazy(() => import("./ActivityCenter"));
 const config = loadProfiles();
 const links = new ProjectLinks();
 function loadLinks() {
@@ -453,14 +456,21 @@ function App() {
         !confirm("退出会中断登录或任务。未启用本机保存的草稿将清除，确定退出？")
       )
         return;
-      if (!flushDrafts() && !confirm("草稿保存失败，仍要退出吗？")) {
+      const flushed = flushDrafts();
+      await Promise.all([...accounts.values()].map((v) => v.draftsSettled));
+      if (
+        (!flushed || [...accounts.values()].some((v) => v.draftError)) &&
+        !confirm("草稿保存失败，仍要退出吗？")
+      ) {
         render();
         return;
       }
       await Promise.allSettled([
         login.cancel(),
         ...[...accounts.values()].map((v) => v.close()),
+        ...[...accounts.values()].map((v) => v.journal.settled),
       ]);
+      await Promise.all([...accounts.values()].map((v) => v.draftsSettled));
       await win.destroy();
     });
     updates.addEventListener("update", render);
@@ -667,17 +677,26 @@ function App() {
       setPhase("idle");
     }
   }
-  function remove() {
+  async function remove() {
     const v = accounts.get(edit.key)!;
     if (v.busy || v.nativeAction || v.nativeOpening || accounts.size === 1)
       return;
-    if (!confirm("移除账号并清除该标签草稿？本地 Codex 文件将保留。")) return;
+    if (
+      !confirm(
+        "移除账号并清除该标签的本机草稿、项目绑定、任务历史和用量？本地 Codex 文件将保留。",
+      )
+    )
+      return;
+    setPhase("disconnect");
     try {
-      if (v.profile.saveDrafts) v.clearDrafts();
+      if (v.profile.ownerHash) await v.journal.clear(v.profile.ownerHash);
+      if (v.profile.ownerHash) v.clearDrafts();
       if (v.profile.ownerHash) links.forget(localStorage, v.profile.ownerHash);
     } catch {
-      setProblem("无法清除本机草稿，请检查存储。");
+      setProblem("无法清除本机数据，请检查存储后重试。");
       return;
+    } finally {
+      setPhase("idle");
     }
     void v.close();
     v.trace.clear();
@@ -690,8 +709,34 @@ function App() {
     }
     dialog("");
   }
+  async function jump(v: Account, thread: string) {
+    if (!accounts.has(v.key) || (v.busy && thread !== v.chat.id)) return;
+    hideDrawer();
+    if (!v.ready) {
+      const opening = enter(v);
+      const seq = intent.current;
+      await opening;
+      if (intent.current !== seq || !v.ready || v.busy || !accounts.has(v.key))
+        return;
+    }
+    intent.current++;
+    select(v.key);
+    dialog("");
+    if (!thread || (thread === v.chat.id && !v.failedOpen)) return;
+    // History rows identify their original account and thread, even when two
+    // users have identical titles or the target is on a later history page.
+    const cached = v.cache.get(thread);
+    const entry = v.list.find((t) => t.id === thread) ?? {
+      id: thread,
+      cwd: cached?.dir ?? "",
+      name: cached?.name,
+      updatedAt: 0,
+    };
+    void v.open(entry);
+  }
+  const center = modal === "任务中心" || modal === "用量统计";
   const waiting = all.reduce((n, v) => n + v.approval.length, 0);
-  const running = all.filter((v) => v.turn).length;
+  const running = all.filter((v) => v.turn || v.taskSending).length;
   return (
     <main
       className={[
@@ -704,7 +749,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 19</span>
+        <span className="alpha">Alpha 20</span>
         <div className="grow" />
         <button
           className="splitSwitch"
@@ -720,6 +765,32 @@ function App() {
           {split ? "单栏" : "双栏"}
         </button>
         <button
+          className={"taskButton" + (waiting ? " attention" : "")}
+          title="任务中心"
+          onClick={() => {
+            intent.current++;
+            dialog("任务中心");
+          }}
+        >
+          <ListChecks />
+          任务中心
+          {(waiting > 0 || running > 0) && (
+            <b>{waiting ? waiting + " 待审批" : running}</b>
+          )}
+        </button>
+        <button
+          className="usageButton"
+          title="用量统计"
+          onClick={() => {
+            intent.current++;
+            dialog("用量统计");
+          }}
+        >
+          <ChartNoAxesCombined />
+          用量统计
+        </button>
+        <button
+          className="logButton"
           title="查看并导出当前账号的续聊日志"
           onClick={() => {
             intent.current++;
@@ -727,7 +798,7 @@ function App() {
           }}
         >
           <FileClock />
-          续聊日志
+          <span>续聊日志</span>
         </button>
         <button
           className={"overviewButton" + (waiting ? " attention" : "")}
@@ -735,9 +806,7 @@ function App() {
           title="账号管理"
         >
           <CircleUserRound />
-          账号管理 · {all.filter((v) => v.ready).length} 个在线
-          {running > 0 && " · " + running + " 个任务"}
-          {waiting > 0 && " · " + waiting + " 项待审批"}
+          账号管理<span>{all.filter((v) => v.ready).length} 在线</span>
         </button>
         <button
           className="surfaceSwitch"
@@ -749,7 +818,7 @@ function App() {
           }}
         >
           <Blend />
-          {glow ? "柔光主题" : "轻量主题"}
+          <span>{glow ? "柔光主题" : "轻量主题"}</span>
         </button>
         <button
           title={dark ? "切换到浅色" : "切换到深色"}
@@ -1111,7 +1180,13 @@ function App() {
           }}
         >
           <div
-            className={modal === "账号管理" ? "modal accountOverview" : "modal"}
+            className={
+              center
+                ? "modal centerDialog"
+                : modal === "账号管理"
+                  ? "modal accountOverview"
+                  : "modal"
+            }
             role="dialog"
             aria-modal="true"
             aria-label={modal}
@@ -1123,7 +1198,16 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal === "项目账号" ? (
+            {center ? (
+              <Suspense fallback={<p role="status">正在加载本机记录…</p>}>
+                <ActivityCenter
+                  accounts={all}
+                  page={modal}
+                  setPage={dialog}
+                  jump={jump}
+                />
+              </Suspense>
+            ) : modal === "项目账号" ? (
               <div className="projectForm">
                 <b>{base(c.dir)}</b>
                 <p>{c.dir}</p>
@@ -1331,33 +1415,58 @@ function App() {
                       </div>
                       {v.ready && <QuotaDetails account={v} />}
                       {v.ready && (
-                        <label className="localDraftOption">
-                          <input
-                            type="checkbox"
-                            checked={!!v.profile.saveDrafts}
-                            onChange={(e) => {
-                              const enabled = e.target.checked;
-                              if (
-                                !confirm(
-                                  enabled
-                                    ? "将此账号的草稿和待核对提问以明文保存在本机，重启后恢复。请勿保存敏感信息。"
-                                    : "关闭并删除此账号保存的本机草稿？当前窗口中的内容将保留。",
+                        <div className="draftSettings">
+                          <label className="localDraftOption">
+                            <input
+                              type="checkbox"
+                              checked={!!v.profile.saveDrafts}
+                              onChange={(e) => {
+                                const enabled = e.target.checked;
+                                if (
+                                  !confirm(
+                                    enabled
+                                      ? v.profile.encryptDrafts
+                                        ? "使用当前 Windows 用户加密保存此账号的本机草稿与待核对提问。切换 Windows 用户或设备后可能无法恢复。确定开启？"
+                                        : "将此账号的草稿和待核对提问以明文保存在本机，重启后恢复。请勿保存敏感信息。"
+                                      : "关闭并删除此账号保存的本机草稿？当前窗口中的内容将保留。",
+                                  )
                                 )
-                              )
-                                return;
-                              try {
-                                if (enabled) v.enableDrafts();
-                                else v.clearDrafts();
-                                save();
-                                flushDrafts();
-                                changed();
-                              } catch {
-                                alert("本机草稿设置失败，请检查存储。");
-                              }
+                                  return;
+                                try {
+                                  if (enabled) v.enableDrafts();
+                                  else v.clearDrafts();
+                                  save();
+                                  flushDrafts();
+                                  changed();
+                                } catch {
+                                  alert("本机草稿设置失败，请检查存储。");
+                                }
+                              }}
+                            />
+                            在本机自动保存草稿
+                          </label>
+                          <select
+                            aria-label={v.profile.name + "草稿保存方式"}
+                            disabled={!!v.profile.saveDrafts}
+                            title={
+                              v.profile.saveDrafts
+                                ? "如需更改保存方式，需先关闭并清除旧副本。"
+                                : "仅在启用自动保存后生效"
+                            }
+                            value={
+                              v.profile.encryptDrafts ? "windows" : "plain"
+                            }
+                            onChange={(e) => {
+                              v.profile.encryptDrafts =
+                                e.target.value === "windows";
+                              save();
+                              changed();
                             }}
-                          />
-                          在本机自动保存草稿
-                        </label>
+                          >
+                            <option value="plain">本机明文</option>
+                            <option value="windows">Windows 加密</option>
+                          </select>
+                        </div>
                       )}
                       {v.ready && <DraftStatus account={v} />}
                     </>

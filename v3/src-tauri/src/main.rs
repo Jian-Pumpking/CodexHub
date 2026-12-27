@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
 mod desktop;
+#[cfg(windows)]
+mod draft_crypto;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -495,6 +497,10 @@ fn main() {
             folder,
             packet,
             memory_mode,
+            #[cfg(windows)]
+            draft_crypto::protect_draft,
+            #[cfg(windows)]
+            draft_crypto::restore_draft,
             export_trace,
             desktop::open_native,
             desktop::native_status,

@@ -1,5 +1,9 @@
 import { normalize } from "./projects.ts";
 
+export type DraftProtection = {
+  seal: (text: string) => Promise<string>;
+  open: (sealed: string) => Promise<string>;
+};
 export type HistoryBoundary = { count: number; last: string };
 export type DraftRow = {
   id: string;
@@ -69,16 +73,26 @@ export class DraftStore {
   constructor(
     private storage: Storage,
     owner: string,
+    private protection?: DraftProtection,
   ) {
     this.prefix = "hubDraft18:" + owner + ":";
     this.legacy = "hubDraft17:" + owner;
     this.off = "hubDraftOff18:" + owner;
   }
   get disabled() {
-    return !!this.storage.getItem(this.off);
+    const state = this.storage.getItem(this.off);
+    return this.protection ? state !== "windows" : !!state;
   }
   enable() {
-    this.storage.removeItem(this.off);
+    if (
+      this.disabled &&
+      (this.keys().length ||
+        this.storage.getItem(this.legacy) ||
+        this.storage.getItem(this.legacy + ":damaged"))
+    )
+      throw Error("请先检查并清除原保存方式的本机副本。");
+    if (this.protection) this.storage.setItem(this.off, "windows");
+    else this.storage.removeItem(this.off);
   }
   matches(key: string | null) {
     return !key || key === this.off || key.startsWith(this.prefix);
@@ -97,13 +111,77 @@ export class DraftStore {
     this.storage.removeItem(this.legacy + ":damaged");
     for (const key of this.keys()) this.storage.removeItem(key);
     this.own.clear();
+    this.prepared.clear();
+    this.decrypted.clear();
     this.copies = [];
     this.notice = "";
+  }
+  // Only protect the canonical row. The timestamp and random revision key
+  // are used to display concurrent versions without storing the draft text.
+  private decrypted = new Map<string, DraftRow>();
+  private prepared = new Map<string, string>();
+  private record(key: string) {
+    const data = parse(this.storage.getItem(key));
+    const row = this.protection
+      ? this.decrypted.get(data?.sealed)
+      : decode(data?.row);
+    return { row, at: data?.at };
+  }
+  async unlock() {
+    if (!this.protection || this.disabled) return;
+    const wanted = new Set<string>();
+    for (const key of this.keys()) {
+      const data = parse(this.storage.getItem(key));
+      if (typeof data?.sealed === "string" && data.sealed)
+        wanted.add(data.sealed);
+    }
+    for (const sealed of this.decrypted.keys())
+      if (!wanted.has(sealed)) this.decrypted.delete(sealed);
+    for (const sealed of wanted) {
+      if (this.decrypted.has(sealed)) continue;
+      try {
+        const row = decode(parse(await this.protection.open(sealed)));
+        if (row) this.decrypted.set(sealed, row);
+      } catch {
+        // The mirror or other independent drafts can still be usable.
+        this.notice = "部分草稿无法解密，请核对原 Windows 用户。";
+      }
+    }
+  }
+  async saveProtected(rows: DraftRow[], current: () => boolean) {
+    if (!this.protection || this.disabled || !current()) return;
+    try {
+      for (const source of rows) {
+        const row = decode(source);
+        if (!row) continue;
+        const prior = this.own.get(draftSlot(row));
+        if (prior && same(prior.row, row)) continue;
+        const plain = JSON.stringify(row);
+        const sealed = await this.protection.seal(plain);
+        if (!current() || this.disabled) return;
+        if (!sealed?.startsWith("hub20.")) throw Error("加密失败");
+        this.prepared.set(plain, sealed);
+        this.decrypted.set(sealed, row);
+      }
+      if (current() && !this.disabled) this.save(rows);
+    } finally {
+      this.prepared.clear();
+      // Forget decrypted copies once their immutable revision has retired.
+      const retained = new Set(
+        this.keys().map((k) => parse(this.storage.getItem(k))?.sealed),
+      );
+      for (const sealed of this.decrypted.keys())
+        if (!retained.has(sealed)) this.decrypted.delete(sealed);
+    }
   }
   private write(row: DraftRow): SavedDraft {
     const key = this.prefix + crypto.randomUUID();
     const at = Date.now();
-    const data = JSON.stringify({ row, at });
+    const sealed = this.protection
+      ? this.prepared.get(JSON.stringify(row))
+      : undefined;
+    if (this.protection && !sealed) throw Error("草稿加密未完成");
+    const data = JSON.stringify(this.protection ? { sealed, at } : { row, at });
     this.storage.setItem(key, data);
     try {
       this.storage.setItem(key + ":copy", data);
@@ -120,11 +198,11 @@ export class DraftStore {
     const keys = new Set(this.keys().map((k) => k.replace(/:copy$/, "")));
     for (const key of keys) {
       let recovered = false;
-      let data = parse(this.storage.getItem(key));
-      let row = decode(data?.row);
+      let data = this.record(key);
+      let row = data.row;
       if (!row) {
-        data = parse(this.storage.getItem(key + ":copy"));
-        row = decode(data?.row);
+        data = this.record(key + ":copy");
+        row = data.row;
         recovered = true;
       }
       if (row)
@@ -146,7 +224,7 @@ export class DraftStore {
   load() {
     if (this.disabled) return [];
     const found = this.scan();
-    const raw = this.storage.getItem(this.legacy);
+    const raw = this.protection ? null : this.storage.getItem(this.legacy);
     if (raw !== null) {
       const rows = parse(raw);
       let damaged = !Array.isArray(rows);

@@ -3098,3 +3098,408 @@ test("server timing that predates the send disqualifies even a seemingly new rep
   await a.reviewSubmission();
   assert.equal(a.chat.draft, "once");
 });
+
+const {
+  turnUsage,
+  summary,
+  taskRecord,
+  readRecord,
+  zeroUsage,
+  dayKey,
+  periods,
+  daysBetween,
+  daily,
+  failureType,
+} = await import("../src/statistics.ts");
+const { Journal } = await import("../src/journal.ts");
+const sampleCounts = (
+  totalTokens,
+  outputTokens = 100,
+  cachedInputTokens = 120,
+) => ({
+  totalTokens,
+  outputTokens,
+  inputTokens: totalTokens - outputTokens,
+  cachedInputTokens,
+});
+const sampleUsage = (totalTokens, outputTokens = 100, cached = 120) => ({
+  total: sampleCounts(totalTokens, outputTokens, cached),
+  last: sampleCounts(320, 65),
+  modelContextWindow: 120000,
+});
+
+test("only attributable new tokens are counted, missing or reset baselines are marked partial", () => {
+  const prior = sampleCounts(6000, 500, 500),
+    total = sampleCounts(7100, 700, 800);
+  const delta = turnUsage(prior, total, sampleCounts(500));
+  assert.deepEqual(delta.counts, sampleCounts(1100, 200, 300));
+  assert.equal(delta.partial, false);
+  assert.deepEqual(turnUsage(zeroUsage, total).counts, total);
+  for (const start of [undefined, sampleCounts(8800, 500)]) {
+    assert.deepEqual(turnUsage(start, total, sampleCounts(500)), {
+      counts: sampleCounts(500),
+      partial: true,
+    });
+  }
+  assert.deepEqual(turnUsage(undefined, total, undefined), {});
+  assert.deepEqual(turnUsage(undefined, total, sampleCounts(12000)), {});
+  assert.equal(
+    turnUsage(zeroUsage, { totalTokens: Infinity }).counts,
+    undefined,
+  );
+  assert.equal(
+    turnUsage(zeroUsage, {
+      totalTokens: 30,
+      inputTokens: 20,
+      cachedInputTokens: 60,
+    }).counts.cachedInputTokens,
+    undefined,
+  );
+});
+test("outcomes, cache, model shares and output speed have independent weighted denominators", () => {
+  const rows = [
+    {
+      outcome: "completed",
+      model: "a",
+      counts: sampleCounts(1100, 100, 500),
+      duration: 1000,
+    },
+    {
+      outcome: "failed",
+      failure: "network",
+      model: "b",
+      counts: sampleCounts(500, 200, 150),
+      duration: 9000,
+    },
+    {
+      outcome: "interrupted",
+      model: "a",
+      counts: sampleCounts(550, 50, 250),
+      duration: 7000,
+      partial: true,
+    },
+    { outcome: "completed", model: "b" },
+  ];
+  const stats = summary(rows);
+  assert.equal(stats.tokens, 2150);
+  assert.equal(stats.measured, 3);
+  assert.equal(stats.partial, 1);
+  assert.equal(stats.missing, 1);
+  assert.equal(stats.cache, 0.5);
+  assert.equal(stats.speed, 30);
+  assert.equal(stats.success, 2 / 3);
+  assert.equal(stats.models.get("a"), 1650);
+  assert.equal(stats.reasons.get("network"), 1);
+  for (const key of ["success", "cache", "speed"])
+    assert.equal(summary([])[key], undefined);
+});
+test("local calendar weeks start Monday, ranges cross months and year boundaries without UTC drift", () => {
+  const sunday = new Date(2026, 0, 4, 18, 45).getTime();
+  const dates = periods(sunday);
+  assert.equal(dayKey(dates.week), "2025-12-29");
+  assert.equal(dayKey(dates.month), "2026-01-01");
+  assert.equal(dayKey(dates.today), "2026-01-04");
+  assert.equal(daysBetween(dates.last30, sunday).length, 30);
+  assert.equal(daysBetween(dates.last7, sunday).length, 7);
+  const observed = daily([
+    { end: dates.today - 1, counts: sampleCounts(900) },
+    { end: sunday, counts: sampleCounts(650), partial: true },
+    { end: sunday },
+  ]);
+  assert.deepEqual(observed.get("2026-01-04"), {
+    tasks: 2,
+    partial: 1,
+    measured: 1,
+    tokens: 650,
+  });
+  assert.equal(observed.get("2026-01-03").tokens, 900);
+});
+test("an activity record is an allowed field set, excludes prompts and repairs corrupt local records", () => {
+  const task = new TurnMonitor("turn", 500);
+  task.setPlan([{ step: "private plan", status: "inProgress" }]);
+  task.model = "test-model";
+  task.baseline = zeroUsage;
+  task.snapshot(sampleUsage(1500));
+  task.finish("failed", 2000);
+  const data = taskRecord("thread", task, 5000, failureType("网络连接中断"));
+  assert.equal(data.failure, "network");
+  const cleaned = readRecord({
+    ...data,
+    plan: task.plan,
+    error: "raw exception",
+    text: "private prompt",
+    cwd: "D:/secret",
+    model: "private text",
+  });
+  assert.doesNotMatch(JSON.stringify(cleaned), /private|secret|raw exception/);
+  assert.equal(readRecord({ ...data, outcome: "__proto__" }), undefined);
+  assert.equal(readRecord({ ...data, turn: null }), undefined);
+  assert.equal(readRecord({ ...data, end: 0 / 0 }), undefined);
+  assert.equal(readRecord({ ...data, duration: -1 }).duration, undefined);
+  assert.equal(
+    readRecord({ ...data, counts: { totalTokens: "900" } }).counts,
+    undefined,
+  );
+});
+test("history uses exact thread and turn IDs, tolerates late snapshots, and never re-adds cleared rows", async () => {
+  const log = new Journal(() => {});
+  const task = new TurnMonitor("same", 500);
+  task.baseline = zeroUsage;
+  task.finish("completed", 2000);
+  log.finish("alpha", task, undefined, 2500);
+  log.finish("bravo", task, undefined, 3000);
+  assert.equal(log.count, 2);
+  task.snapshot(sampleUsage(1500));
+  log.amend("alpha", task);
+  log.amend("alpha", task);
+  assert.equal(log.count, 2);
+  assert.equal(log.get("alpha", "same").end, 2500);
+  assert.equal(log.get("alpha", "same").counts.totalTokens, 1500);
+  assert.equal(log.get("bravo", "same").counts, undefined);
+  task.snapshot(sampleUsage(1400));
+  log.amend("alpha", task);
+  assert.equal(log.get("alpha", "same").counts.totalTokens, 1500);
+  await log.clear();
+  log.amend("alpha", task);
+  assert.equal(log.count, 0);
+});
+test("a fresh turn and two followups count only per-turn deltas, even after closing the history cache", async () => {
+  const a = account();
+  a.fresh("D:/src");
+  let i = 0;
+  replyOn(a, (p) => {
+    if (p.method === "thread/start")
+      return setupThread("thread", { model: "actual-model" });
+    if (p.method === "turn/start") return { turn: { id: "t" + ++i } };
+    if (p.method === "thread/resume")
+      return setupThread("thread", {
+        thread: {
+          id: "thread",
+          turns: [
+            { id: "t1", status: "completed" },
+            { id: "t2", status: "completed" },
+          ],
+        },
+      });
+    return { data: [] };
+  });
+  for (const [num, total] of [
+    [1, 1100],
+    [2, 1800],
+    [3, 2050],
+  ]) {
+    a.chat.draft = "private message";
+    if (num === 3) {
+      a.chat.attached = false;
+      a.chat.task = undefined;
+    }
+    await a.send();
+    const id = "t" + num;
+    tokens(a, id, sampleUsage(total, 100 * num, 120 * num));
+    notify(a, "turn/completed", {
+      turn: { id, status: "completed", durationMs: 1200 },
+    });
+  }
+  assert.deepEqual(
+    a.journal.entries.map((r) => r.counts.totalTokens),
+    [1100, 700, 250],
+  );
+  assert.equal(summary(a.journal.entries).tokens, 2050);
+  assert.equal(a.journal.entries[0].model, "actual-model");
+  assert.doesNotMatch(JSON.stringify(a.journal.entries), /private|src/);
+});
+test("opening historical messages never fabricates an activity or charges old tokens to a new turn", async () => {
+  const a = account();
+  const thread = {
+    id: "thread",
+    cwd: "D:/src",
+    turns: [
+      { id: "external", status: "completed", durationMs: 2000, items: [] },
+    ],
+  };
+  replyOn(a, (p) =>
+    p.method === "thread/read"
+      ? { thread }
+      : p.method === "thread/resume"
+        ? setupThread("thread", { thread })
+        : p.method === "turn/start"
+          ? { turn: { id: "new" } }
+          : { data: [] },
+  );
+  await a.open({ id: "thread", cwd: "D:/src" });
+  assert.equal(a.journal.count, 0);
+  a.chat.draft = "hello";
+  await a.send();
+  tokens(a, "new", sampleUsage(905000, 12000));
+  notify(a, "turn/completed", {
+    turn: {
+      id: "new",
+      status: "failed",
+      error: { message: "usage limit exceeded" },
+    },
+  });
+  const r = a.journal.get("thread", "new");
+  assert.equal(r.partial, true);
+  assert.equal(r.counts.totalTokens, 320);
+  assert.equal(r.failure, "quota");
+  assert.equal(summary(a.journal.entries).speed, undefined);
+});
+
+test("protected draft revisions and mirrors contain only opaque payloads and never fall back to plaintext", async () => {
+  const storage = fakeStorage();
+  const sealed = new Map();
+  const codec = {
+    seal: async (text) => {
+      const id = "hub20." + crypto.randomUUID();
+      sealed.set(id, text);
+      return id;
+    },
+    open: async (id) => sealed.get(id),
+  };
+  const a = new DraftStore(storage, "owner", codec);
+  a.enable();
+  const row = {
+    ...saved("private-draft"),
+    submitted: "private-prompt",
+    turnId: "t1",
+    boundary: { last: "t0", count: 1 },
+  };
+  await a.saveProtected([row], () => true);
+  const values = JSON.stringify([...storage.map.values()]);
+  assert.doesNotMatch(values, /private|D:|thread|t1/);
+  assert.equal(
+    [...storage.map.keys()].filter((k) => k.startsWith("hubDraft18:")).length,
+    2,
+  );
+  assert.ok(new DraftStore(storage, "owner").disabled);
+  const b = new DraftStore(storage, "owner", codec);
+  await b.unlock();
+  assert.deepEqual(b.load(), [row]);
+  const stale = new DraftStore(storage, "owner", codec);
+  await stale.unlock();
+  stale.load();
+  codec.seal = async () => {
+    throw Error("unavailable");
+  };
+  await assert.rejects(() =>
+    a.saveProtected([saved("secret-new")], () => true),
+  );
+  assert.deepEqual(b.load(), [row]);
+  assert.doesNotMatch(JSON.stringify([...storage.map.values()]), /secret/);
+  b.clear();
+  assert.ok(stale.disabled);
+  assert.deepEqual([...storage.map.keys()], ["hubDraftOff18:owner"]);
+});
+test("disabling drafts while Windows protection is pending cannot resurrect data", async () => {
+  const storage = fakeStorage();
+  let done;
+  const a = new DraftStore(storage, "owner", {
+    seal: () =>
+      new Promise((resolve) => {
+        done = resolve;
+      }),
+    open: async () => "",
+  });
+  a.enable();
+  const job = a.saveProtected([saved("erase")], () => true);
+  a.clear();
+  done("hub20.payload");
+  await job;
+  assert.deepEqual([...storage.map.keys()], ["hubDraftOff18:owner"]);
+});
+test("the protected checkpoint precedes dispatch and a protection failure keeps the prompt local", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage",
+  );
+  const storage = fakeStorage();
+  Object.defineProperty(globalThis, "localStorage", {
+    value: storage,
+    configurable: true,
+  });
+  try {
+    const a = account();
+    a.profile.ownerHash = "a".repeat(64);
+    a.profile.encryptDrafts = true;
+    a.enableDrafts();
+    prepare(a, "first protected");
+    const encrypted = new Map();
+    let fail = true;
+    native = (cmd, args) => {
+      if (cmd === "protect_draft") {
+        if (fail) throw Error("DPAPI error");
+        const key = "hub20." + crypto.randomUUID();
+        encrypted.set(key, args.data);
+        return key;
+      }
+      if (cmd === "restore_draft") return encrypted.get(args.sealed);
+    };
+    let calls = 0;
+    write = (p) => {
+      calls++;
+      const entry = [...storage.map.values()].find((v) => v.includes("hub20."));
+      assert.ok(entry);
+      assert.equal(
+        JSON.parse(encrypted.get(JSON.parse(entry).sealed)).submitted,
+        "first protected",
+      );
+      a.receive({
+        id: p.id,
+        result: { turn: { id: "one", status: "inProgress" } },
+      });
+    };
+    await a.send();
+    await a.draftsSettled;
+    assert.equal(calls, 0);
+    assert.ok(a.draftError);
+    assert.equal(a.chat.draft, "first protected");
+    fail = false;
+    await a.send();
+    await a.draftsSettled;
+    assert.equal(calls, 1);
+    assert.equal(a.draftError, "");
+    assert.doesNotMatch(
+      JSON.stringify([...storage.map.values()]),
+      /first protected/,
+    );
+    // The session trace stores IDs for diagnosis. Draft bodies and their
+    // mirrors must be opaque, including their embedded thread IDs.
+    const revisions = [...storage.map].filter(([k]) =>
+      k.startsWith("hubDraft18:"),
+    );
+    assert.equal(revisions.length, 2);
+    assert.doesNotMatch(JSON.stringify(revisions), /thread|first protected/);
+    const b = new Account({ ...a.profile });
+    await b.unlockDrafts();
+    b.restoreLocalDrafts();
+    assert.equal(b.cache.get("thread").pendingCheck.turnId, "one");
+    b.clearDrafts();
+  } finally {
+    if (descriptor)
+      Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete globalThis.localStorage;
+  }
+});
+
+test("clearing local history keeps turns that finish while deletion is pending", async () => {
+  const journal = new Journal(() => {});
+  const task = new TurnMonitor("prior", 1);
+  task.finish("completed", 100);
+  journal.finish("same", task);
+  const clearing = journal.clear();
+  const later = new TurnMonitor("later", 2);
+  later.finish("completed", 100);
+  journal.finish("same", later);
+  await clearing;
+  assert.deepEqual(
+    journal.entries.map((r) => r.turn),
+    ["later"],
+  );
+});
+test("a late smaller snapshot does not lower the next round's token baseline", () => {
+  const task = new TurnMonitor("done", 10);
+  task.snapshot(sampleUsage(7000, 900));
+  task.finish("completed", 100);
+  task.snapshot(sampleUsage(6200, 600));
+  assert.equal(task.usage.total.totalTokens, 7000);
+});

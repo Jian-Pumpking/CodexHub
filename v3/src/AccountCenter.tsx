@@ -73,7 +73,8 @@ export function Countdown({ seconds }: { seconds?: number }) {
       {mins <= 0
         ? "等待额度确认"
         : "约 " +
-          (mins >= 60 ? Math.floor(mins / 60) + " 小时 " : "") +
+          (mins >= 1440 ? Math.floor(mins / 1440) + " 天 " : "") +
+          (mins >= 60 ? Math.floor((mins % 1440) / 60) + " 小时 " : "") +
           (mins % 60) +
           " 分钟后重置"}
     </span>
@@ -457,33 +458,39 @@ export function AccountCenter({
           </button>
         </p>
       )}
-      <button
-        className="localDraftOption"
-        onClick={async () => {
-          try {
-            const enable = preference("hubNotify") !== "yes";
-            if (
-              enable &&
-              (typeof Notification === "undefined" ||
-                (await Notification.requestPermission()) !== "granted")
-            ) {
-              alert("系统未允许通知，仍会尝试通过任务栏提醒。");
-              return;
-            }
-            localStorage.setItem("hubNotify", enable ? "yes" : "no");
-            changed();
-          } catch {
-            alert("无法设置系统通知，请检查系统权限与本机存储。");
-          }
-        }}
-      >
-        {preference("hubNotify") === "yes" ? "关闭" : "开启"}
-        后台任务完成与失败通知
-      </button>
+      <NotificationToggle />
       <small className="centerHelp">
         仅管理本次由 Hub
         启动且可确认归属的进程。未托管时，原生客户端仍可能在运行。请先连接对应账号再操作。切换账号不会迁移或重发任务。
       </small>
     </div>
+  );
+}
+
+export function NotificationToggle() {
+  return (
+    <button
+      className="localDraftOption"
+      onClick={async () => {
+        try {
+          const enable = preference("hubNotify") !== "yes";
+          if (
+            enable &&
+            (typeof Notification === "undefined" ||
+              (await Notification.requestPermission()) !== "granted")
+          ) {
+            alert("系统未允许通知，仍会尝试通过任务栏提醒。");
+            return;
+          }
+          localStorage.setItem("hubNotify", enable ? "yes" : "no");
+          changed();
+        } catch {
+          alert("无法设置系统通知，请检查系统权限与本机存储。");
+        }
+      }}
+    >
+      {preference("hubNotify") === "yes" ? "关闭" : "开启"}
+      后台任务完成与失败通知
+    </button>
   );
 }

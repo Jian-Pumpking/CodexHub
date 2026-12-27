@@ -1,6 +1,6 @@
 // The app-server reports a snapshot for the latest model call and a cumulative
 // snapshot for the thread. Neither is the account's rate limit.
-type Counts = {
+export type Counts = {
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -16,7 +16,7 @@ export type Step = {
   step: string;
   status: "pending" | "inProgress" | "completed";
 };
-type Outcome = "completed" | "interrupted" | "failed";
+export type Outcome = "completed" | "interrupted" | "failed";
 export const outcomes = {
   completed: "已完成",
   interrupted: "已停止",
@@ -50,6 +50,8 @@ export class TurnMonitor {
   plan: Step[] = [];
   recent: string[] = [];
   usage?: Snapshot;
+  baseline?: Counts;
+  model = "";
   private sampledMs = 0;
   constructor(
     readonly id: string,
@@ -85,6 +87,14 @@ export class TurnMonitor {
     const last = counts(raw.last),
       total = counts(raw.total);
     if (last.totalTokens === undefined && total.totalTokens === undefined)
+      return;
+    // Do not regress the baseline for the next turn when a stale snapshot
+    // arrives after a final, higher cumulative total.
+    if (
+      this.outcome &&
+      this.usage?.total.totalTokens !== undefined &&
+      (total.totalTokens ?? -1) < this.usage.total.totalTokens
+    )
       return;
     this.usage = {
       last,

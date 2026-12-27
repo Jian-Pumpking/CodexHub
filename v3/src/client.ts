@@ -9,7 +9,9 @@ import {
   type SavedDraft,
 } from "./drafts.ts";
 import { Usage, explain, quotaMessage } from "./usage.ts";
-import { activity, TurnMonitor, outcomes } from "./monitor.ts";
+import { activity, TurnMonitor, outcomes, type Counts } from "./monitor.ts";
+import { Journal } from "./journal.ts";
+import { failureType, zeroUsage } from "./statistics.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
 import { ownerHash } from "./profiles.ts";
 import { normalize, sameProject, overlaps } from "./projects.ts";
@@ -17,6 +19,7 @@ export { sameProject } from "./projects.ts";
 export type Profile = {
   ownerHash?: string;
   saveDrafts?: boolean;
+  encryptDrafts?: boolean;
   key: string;
   name: string;
   home: string;
@@ -304,6 +307,7 @@ export class Account {
   turn = "";
   unread = false;
   readonly usage = new Usage();
+  readonly journal = new Journal(changed);
   quotaChecking = false;
   quotaError = "";
   models: Model[] = [];
@@ -485,7 +489,14 @@ export class Account {
   }
   private submitted?: Message;
   private submittedAt = 0;
-  private outputBefore?: number;
+  private dispatchPending = false;
+  private baseline?: Counts;
+  get taskSending() {
+    return !!(this.busy && (this.submitted || this.doing === "准备会话"));
+  }
+  get taskStarted() {
+    return this.submitted ? this.submittedAt : undefined;
+  }
   private earlyPlan?: Packet;
   private earlyUsage?: Packet;
   private turnError?: Packet;
@@ -610,6 +621,54 @@ export class Account {
   get dirty() {
     return !!this.chat.draft || [...this.cache.values()].some((c) => c.draft);
   }
+  private draftWork = Promise.resolve();
+  private lastCheckpoint = "";
+  private draftLoading = false;
+  get draftsSettled() {
+    return this.draftWork;
+  }
+  private async unlockDrafts() {
+    if (
+      !this.profile.encryptDrafts ||
+      !this.profile.saveDrafts ||
+      this.draftLoading
+    )
+      return;
+    this.draftLoading = true;
+    try {
+      const store = this.draftStore();
+      await store.unlock();
+      if (store === this.drafts && this.restoredDrafts) store.refresh();
+    } finally {
+      this.draftLoading = false;
+    }
+  }
+  private protectRows(store: DraftStore, rows: DraftRow[]) {
+    const signature = JSON.stringify(rows);
+    if (this.lastCheckpoint === signature) return !this.draftError;
+    this.lastCheckpoint = signature;
+    const current = () => this.drafts === store && !!this.profile.saveDrafts;
+    this.draftWork = this.draftWork.then(async () => {
+      if (!current()) return;
+      try {
+        await store.saveProtected(rows, current);
+        if (current() && this.draftError) {
+          this.draftError = "";
+          changed();
+        }
+      } catch {
+        if (!current()) return;
+        this.lastCheckpoint = "";
+        const error =
+          "Windows 草稿加密保存失败。未改用明文，请检查本机存储并重试。";
+        if (this.draftError !== error) {
+          this.draftError = error;
+          changed();
+        }
+      }
+    });
+    return true;
+  }
   private restoredDrafts = false;
   private drafts?: DraftStore;
   draftError = "";
@@ -628,19 +687,31 @@ export class Account {
     changed();
   }
   private draftStore() {
+    const owner = this.profile.ownerHash!;
     return (this.drafts ??= new DraftStore(
       localStorage,
-      this.profile.ownerHash!,
+      owner,
+      this.profile.encryptDrafts
+        ? {
+            seal: (data) => invoke<string>("protect_draft", { owner, data }),
+            open: (sealed) =>
+              invoke<string>("restore_draft", { owner, sealed }),
+          }
+        : undefined,
     ));
   }
   clearDrafts() {
     if (this.profile.ownerHash) this.draftStore().clear();
+    this.drafts = undefined;
+    this.lastCheckpoint = "";
     this.profile.saveDrafts = false;
     this.draftError = "";
     this.restoredDrafts = false;
   }
   enableDrafts() {
     if (!this.ready || !this.profile.ownerHash) return;
+    this.drafts = undefined;
+    this.lastCheckpoint = "";
     this.draftStore().enable();
     this.profile.saveDrafts = true;
     this.saveDrafts();
@@ -653,14 +724,32 @@ export class Account {
         this.drafts = undefined;
         this.draftError = "";
         this.restoredDrafts = false;
-      } else this.drafts.refresh();
+      } else if (this.profile.encryptDrafts && this.ready) {
+        const store = this.drafts;
+        this.draftWork = this.draftWork
+          .then(async () => {
+            await store.unlock();
+            if (this.drafts !== store) return;
+            store.refresh();
+            changed();
+          })
+          .catch(() => {
+            this.draftError = "无法同步加密草稿，请重试。";
+            changed();
+          });
+      } else if (!this.profile.encryptDrafts) this.drafts.refresh();
     } catch {
       this.draftError = "无法同步本机草稿，请重试。";
     }
     changed();
   }
   saveDrafts() {
-    if (!this.profile.saveDrafts || !this.profile.ownerHash) return true;
+    if (
+      !this.profile.saveDrafts ||
+      !this.profile.ownerHash ||
+      this.draftLoading
+    )
+      return true;
     try {
       if (!this.restoredDrafts && this.ready) this.restoreLocalDrafts();
       if (!this.restoredDrafts) return !this.draftError;
@@ -689,6 +778,8 @@ export class Account {
           returned: pending?.returned,
         });
       }
+      if (this.profile.encryptDrafts)
+        return this.protectRows(this.draftStore(), rows);
       this.draftStore().save(rows);
       this.draftError = "";
       return true;
@@ -849,6 +940,7 @@ export class Account {
       this.markFailed(failure, this.turn);
     }
     this.epoch = "";
+    this.dispatchPending = false;
     this.lineage.clear();
     this.loaded.clear();
     this.restarting = false;
@@ -960,7 +1052,16 @@ export class Account {
         this.persist?.();
       }
       this.plan = account.planType;
+      if (this.profile.encryptDrafts && this.profile.saveDrafts) {
+        try {
+          await this.unlockDrafts();
+        } catch {
+          this.draftError = "加密草稿读取失败，请检查本机存储。";
+        }
+        if (this.epoch !== epoch) return false;
+      }
       this.ready = true;
+      void this.journal.load(hash);
       this.restoreLocalDrafts();
       this.status = "已连接";
       this.restarting = false;
@@ -1365,6 +1466,27 @@ export class Account {
             name: c.name,
             updatedAt: 0,
           };
+          if (
+            known &&
+            state.submittedAt &&
+            Object.hasOwn(outcomes, known.status) &&
+            !this.journal.get(c.id, known.id)
+          ) {
+            const task = new TurnMonitor(known.id, state.submittedAt);
+            task.outcome = known.status;
+            if (Number.isSafeInteger(known.durationMs) && known.durationMs >= 0)
+              task.duration = known.durationMs;
+            task.model = c.model || c.savedModel;
+            const end = Number.isSafeInteger(known.completedAt)
+              ? known.completedAt * (known.completedAt < 1e12 ? 1000 : 1)
+              : state.submittedAt + (task.duration ?? 0);
+            this.journal.finish(
+              c.id,
+              task,
+              failureType(explain(known.error).message),
+              end,
+            );
+          }
           this.applyHistory(entry, thread);
           if (completed && state.returned && c.draft === state.text)
             c.draft = "";
@@ -1629,12 +1751,36 @@ export class Account {
       c.lastSend = { method, original, target: c.id, at, seen };
       this.doing = "正在发送";
       this.submittedAt = Date.now();
-      this.outputBefore = freshThread ? 0 : c.task?.usage?.total.outputTokens;
+      // Only the preceding turn of this exact thread can be a baseline.
+      // Forks and sparse resumes can include arbitrary prior consumption.
+      const priorId =
+        c.boundary?.last || (method === "已连接" ? c.task?.id : undefined);
+      this.baseline = freshThread
+        ? zeroUsage
+        : !copy && priorId
+          ? ((c.task?.id === priorId ? c.task.usage?.total : undefined) ??
+            this.journal.get(c.id, priorId)?.cumulative)
+          : undefined;
+      this.dispatchPending = true;
       pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
       this.saveDrafts();
       changed();
+      if (this.profile.saveDrafts && this.profile.encryptDrafts) {
+        await this.draftWork;
+        if (
+          this.epoch !== epoch ||
+          this.submitted !== pending ||
+          this.chat !== c
+        )
+          return;
+        if (this.draftError)
+          throw Error("加密草稿未保存，未发送提问。请重试保存。");
+        if (this.sendBlocked || !checkWriters())
+          throw Error("账号或项目状态已变化，已取消发送。");
+      }
+      this.dispatchPending = false;
       const r = await this.rpc("turn/start", {
         threadId: c.id,
         input: [{ type: "text", text }],
@@ -1691,6 +1837,7 @@ export class Account {
         c.draft = text;
       }
       if (epoch === this.epoch && (!pending || this.submitted === pending)) {
+        this.dispatchPending = false;
         const failure = explain(e);
         if (failure.quota) this.usage.exhaust();
         c.sendError = failure.message;
@@ -1714,7 +1861,13 @@ export class Account {
     this.trace.record("accepted", { afterId: this.chat.id, turnId: id });
     if (this.chat.lastSend) this.chat.lastSend.turnId = id;
     this.doing = "思考中";
-    const task = new TurnMonitor(id, this.submittedAt, this.outputBefore);
+    const task = new TurnMonitor(
+      id,
+      this.submittedAt,
+      this.baseline?.outputTokens,
+    );
+    task.baseline = this.baseline;
+    task.model = this.chat.model || this.chat.savedModel;
     task.record(this.doing);
     if (this.earlyPlan?.turnId === id) task.setPlan(this.earlyPlan.plan);
     if (this.earlyUsage?.turnId === id)
@@ -1749,6 +1902,16 @@ export class Account {
       const failure = explain(this.turnError ?? turn.error);
       if (failure.quota) this.usage.exhaust();
       this.markFailed(failure.message, turn.id);
+    }
+    if (c.task?.id === turn.id && c.task) {
+      if (typeof turn.model === "string") c.task.model = turn.model;
+      this.journal.finish(
+        c.id,
+        c.task,
+        turn.status === "failed"
+          ? failureType(explain(this.turnError ?? turn.error).message)
+          : undefined,
+      );
     }
     if (turn.status === "interrupted") this.error = "已停止";
     for (const m of c.messages) m.streaming = false;
@@ -1904,7 +2067,8 @@ export class Account {
       }
       return;
     }
-    const running = this.busy && (this.submitted || this.turn);
+    const running =
+      !this.dispatchPending && this.busy && (this.submitted || this.turn);
     if (m.id != null) {
       if (
         [
@@ -1928,6 +2092,7 @@ export class Account {
     }
     if (
       this.submitted &&
+      !this.dispatchPending &&
       !this.turn &&
       p.threadId === c.id &&
       p.turnId &&
@@ -1956,7 +2121,8 @@ export class Account {
       )
         return;
       target.task.snapshot(p.tokenUsage);
-      if (target === c) changed();
+      if (target.task.outcome) this.journal.amend(target.id, target.task);
+      if (target === c || target.task.outcome) changed();
       return;
     }
     if (!running || !c.id || c.id !== p.threadId) return;
