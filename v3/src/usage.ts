@@ -166,6 +166,7 @@ export class Usage {
   ) {
     const newer = this.progress;
     this.progress = undefined;
+    if (snapshot?.limitId != null && snapshot.limitId !== "codex") return false;
     const denial =
       allowed === false ||
       snapshot?.spendControlReached ||
@@ -223,10 +224,9 @@ export class Usage {
       for (const oldKey of ["primary", "secondary"] as const) {
         const old = this.exhausted[oldKey];
         if (!old) continue;
-        const samePeriod =
-          duration && old.windowDurationMins
-            ? duration === old.windowDurationMins
-            : oldKey === key;
+        const samePeriod = old.windowDurationMins
+          ? duration === old.windowDurationMins
+          : oldKey === key;
         if (!samePeriod) continue;
         delete this.exhausted[oldKey];
         if (oldKey !== key) delete this.periods[oldKey];
@@ -246,6 +246,7 @@ export class Usage {
     fromRead = false,
     alreadyConfirmed = false,
   ) {
+    if (q?.limitId != null && q.limitId !== "codex") return;
     if (fromRead && !alreadyConfirmed) this.confirmPeriods(q);
     if (this.progress && !fromRead && q)
       this.progress = this.mergeWindows(this.progress, q);
@@ -272,7 +273,13 @@ export class Usage {
     const incoming = quotaDetails(q);
     for (const key of ["primary", "secondary"] as const) {
       const w = this.periods[key];
-      if (w && (w.usedPercent ?? 0) >= 100) this.exhausted[key] = w;
+      if (w && (w.usedPercent ?? 0) >= 100) {
+        const prior = this.exhausted[key]?.windowDurationMins;
+        this.exhausted[key] =
+          prior && !w.windowDurationMins
+            ? { ...w, windowDurationMins: prior }
+            : w;
+      }
     }
     const cap = this.periods.individualLimit;
     if (cap && cap.limit !== "unlimited" && cap.remainingPercent <= 0)

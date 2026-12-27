@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.21";
+export const hubVersion = "3.0.0-alpha.22";
 type Fields = {
   method?: string;
   request?: number;
@@ -81,6 +81,10 @@ const events = [
   "thread/started",
   "turn/started",
   "turn/completed",
+  "candidate",
+  "late_response",
+  "turn_conflict",
+  "reviewed",
   "accepted",
   "after",
   "after_related",
@@ -127,8 +131,17 @@ export class SessionTrace {
   private storageKey: string;
   volatile = false;
   current: string = crypto.randomUUID();
+  private static key(key: string) {
+    return "hubTrace12:" + key;
+  }
+  static async erase(key: string) {
+    const name = SessionTrace.key(key);
+    const clear = () => localStorage.removeItem(name);
+    if (globalThis.navigator?.locks) await navigator.locks.request(name, clear);
+    else clear();
+  }
   constructor(key: string) {
-    this.storageKey = "hubTrace12:" + key;
+    this.storageKey = SessionTrace.key(key);
     this.sync(this.storageKey);
   }
   retire() {

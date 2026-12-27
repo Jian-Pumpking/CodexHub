@@ -172,6 +172,76 @@ export function mergeProfiles(
   return [...result.values()];
 }
 
+// The primary is the commit point. Stage the backup and the cleanup ticket
+// first. Until the primary write succeeds no local data may be destroyed.
+const removedPrefix = "hubRemoved22:";
+type Cleanup = (key: string, owner?: string) => Promise<void>;
+function commitRemoval(storage: Storage, profile: Profile, disk: Profile[]) {
+  const current = disk.find((p) => p.key === profile.key);
+  if (
+    !current ||
+    current.home !== profile.home ||
+    current.ownerHash !== profile.ownerHash
+  )
+    throw Error("账号身份已变化，请重新核对后移除。");
+  const remaining = mergeProfiles([profile], [], disk);
+  const next = JSON.stringify(remaining);
+  const ticket = removedPrefix + profile.key;
+  if (storage.getItem("hubProfiles") === null)
+    storage.setItem("hubProfiles", JSON.stringify(disk));
+  const written: [string, string | null][] = [];
+  const stage = (key: string, value: string) => {
+    const prior = storage.getItem(key);
+    storage.setItem(key, value);
+    written.push([key, prior]);
+  };
+  try {
+    stage(ticket, profile.ownerHash ?? "-");
+    stage("hubProfilesPending", next);
+    stage("hubProfilesBackup", next);
+    storage.setItem("hubProfiles", next);
+  } catch (error) {
+    // Storage writes are atomic per key. A valid old primary still wins
+    // even if a second storage failure interrupts a rollback.
+    for (const [key, prior] of written.reverse()) {
+      try {
+        if (prior === null) storage.removeItem(key);
+        else storage.setItem(key, prior);
+      } catch {
+        /* leave the valid primary in charge */
+      }
+    }
+    throw error;
+  }
+  try {
+    storage.removeItem("hubProfilesPending");
+  } catch {
+    /* identical mirror */
+  }
+  return ticket;
+}
+async function finishRemoval(
+  storage: Storage,
+  ticket: string,
+  cleanup: Cleanup,
+) {
+  try {
+    const key = ticket.slice(removedPrefix.length);
+    const owner = storage.getItem(ticket);
+    if (!owner || !key || (owner !== "-" && !/^[a-f0-9]{64}$/.test(owner)))
+      return false;
+    const current = readProfiles(storage);
+    if (current.warning) return false;
+    // A crash before commit or a re-added label invalidates the old ticket.
+    if (!current.rows.some((p) => p.key === key || p.ownerHash === owner))
+      await cleanup(key, owner === "-" ? undefined : owner);
+    storage.removeItem(ticket);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class ProfileWriter {
   private base: Profile[];
   private queue = Promise.resolve();
@@ -188,26 +258,67 @@ export class ProfileWriter {
   synced(rows: Profile[]) {
     if (!this.pending) this.base = copyProfiles(rows);
   }
-  write(rows: Profile[], storage?: Storage) {
-    const desired = copyProfiles(rows);
+  private enqueue<T>(commit: () => T | Promise<T>) {
     this.writing++;
-    const commit = () => {
-      const target = storage ?? localStorage;
-      const latest = readProfiles(target);
-      const merged = mergeProfiles(this.base, desired, latest.rows);
-      storeProfiles(target, merged);
-      this.base = desired;
-    };
     const job = this.queue
-      .then(() =>
-        globalThis.navigator?.locks
-          ? navigator.locks.request("codex-hub-profiles", commit)
-          : commit(),
-      )
+      .then(async () => {
+        if (!globalThis.navigator?.locks) return await commit();
+        // Keep synchronous storage exceptions on the promise path as well.
+        // Some lock implementations retain the lock on a thrown callback.
+        return await navigator.locks.request("codex-hub-profiles", async () =>
+          commit(),
+        );
+      })
       .finally(() => {
         this.writing--;
       });
-    this.queue = job.catch(() => {});
+    this.queue = job.then(
+      () => {},
+      () => {},
+    );
     return job;
+  }
+  write(rows: Profile[], storage?: Storage) {
+    const desired = copyProfiles(rows);
+    const prior = new Set(this.base.map((p) => p.key));
+    return this.enqueue(() => {
+      const target = storage ?? localStorage;
+      const latest = readProfiles(target);
+      const merged = mergeProfiles(this.base, desired, latest.rows);
+      for (const row of merged) {
+        if (
+          !latest.rows.some((p) => p.key === row.key) &&
+          (prior.has(row.key) || target.getItem(removedPrefix + row.key))
+        )
+          throw Error("该账号已移除或仍在清理，请核对账号列表后重试。");
+      }
+      storeProfiles(target, merged);
+      this.base = desired;
+    });
+  }
+  remove(profile: Profile, cleanup: Cleanup, storage?: Storage) {
+    const expected = { ...profile };
+    return this.enqueue(async () => {
+      const target = storage ?? localStorage;
+      const disk = readProfiles(target);
+      if (disk.warning) throw Error("账号配置异常，请先核对本机备份。");
+      const ticket = commitRemoval(target, expected, disk.rows);
+      this.base = this.base.filter((p) => p.key !== expected.key);
+      return finishRemoval(target, ticket, cleanup);
+    });
+  }
+  retryRemovals(cleanup: Cleanup, storage?: Storage) {
+    return this.enqueue(async () => {
+      const target = storage ?? localStorage;
+      const tickets: string[] = [];
+      for (let i = 0; i < target.length; i++) {
+        const key = target.key(i);
+        if (key?.startsWith(removedPrefix)) tickets.push(key);
+      }
+      let complete = true;
+      for (const ticket of tickets)
+        if (!(await finishRemoval(target, ticket, cleanup))) complete = false;
+      return complete;
+    });
   }
 }

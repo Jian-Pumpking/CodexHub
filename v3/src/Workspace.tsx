@@ -209,6 +209,7 @@ export function Workspace({
   bindName,
   warning,
   clearWarning,
+  retryCleanup,
   inputMap,
 }: {
   account: Account;
@@ -227,11 +228,30 @@ export function Workspace({
   bindName: string;
   warning: string;
   clearWarning: () => void;
+  retryCleanup?: () => void;
   inputMap: Map<Account, HTMLTextAreaElement>;
 }) {
   const c = a.chat,
     approval = a.approval[0],
+    revision = a.approvalRevision,
     action = approval && a.approvalAction(approval);
+  const pressed = useRef<HTMLButtonElement | null>(null);
+  // Replacing the controls cancels a held Space key. Check the original
+  // pointer target too, including touch clicks synthesized after a repaint.
+  const decision = (allow: boolean) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      pressed.current = e.currentTarget;
+    },
+    onPointerCancel: () => {
+      pressed.current = null;
+    },
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+      const same = pressed.current === e.currentTarget;
+      pressed.current = null;
+      if (e.detail === 0 || (e.detail === 1 && same))
+        void a.decide(allow, approval, action.details, revision);
+    },
+  });
   const overview = () => dialog("账号管理");
   const writers = a.otherWriters;
   const [jump, setJump] = useState(false);
@@ -490,23 +510,32 @@ export function Workspace({
       {warning && (
         <div className="targetWarning" role="alert">
           <div>{warning}</div>
-          <button
-            onClick={() => {
-              clearWarning();
-            }}
-          >
-            知道了
+          <button onClick={retryCleanup ?? clearWarning}>
+            {retryCleanup ? "重试清理" : "知道了"}
           </button>
         </div>
       )}
-      {c.pendingCheck && a.ready && !a.failedOpen && (
+      {c.otherWindow && a.ready && !a.failedOpen && (
+        <div className="targetWarning" role="status">
+          <div>
+            <strong>另一窗口正在处理此会话 · {c.id.slice(-6)}</strong>
+            <span>
+              本窗口已暂停发送。任务结束后将核对最新历史，草稿会保留。
+            </span>
+          </div>
+        </div>
+      )}
+      {c.pendingCheck && a.ready && !a.failedOpen && !c.otherWindow && (
         <div className="targetWarning" role="alert">
           <div>
             <strong>
-              任务状态待确认 · {c.id.slice(-6)}
+              {c.pendingCheck.conflict ? "任务回执冲突" : "任务状态待确认"} ·{" "}
+              {c.id.slice(-6)}
               {c.pendingCheck.turnId
-                ? " / " + c.pendingCheck.turnId.slice(-6)
+                ? " / 回执 " + c.pendingCheck.turnId.slice(-6)
                 : ""}
+              {c.pendingCheck.candidate &&
+                " / 候选 " + c.pendingCheck.candidate.slice(-6)}
             </strong>
             <span>{c.pendingCheck.note}</span>
           </div>
@@ -723,7 +752,7 @@ export function Workspace({
             </button>
           )}
           {approval && (
-            <div className="approval">
+            <div className="approval" key={a.key + ":" + revision}>
               <strong title={a.email}>
                 {action.label}
                 {" · " + a.profile.name}
@@ -743,21 +772,13 @@ export function Workspace({
                   {a.approvalError}
                 </div>
               )}
-              <button
-                disabled={!!a.deciding}
-                onClick={(e) => {
-                  if (e.detail <= 1) void a.decide(false, approval);
-                }}
-              >
+              <button disabled={!!a.deciding} {...decision(false)}>
                 拒绝
               </button>
               <button
                 className="primary"
                 disabled={!!a.deciding || !action.allowed}
-                onClick={(e) => {
-                  if (e.detail <= 1)
-                    void a.decide(true, approval, action.details);
-                }}
+                {...decision(true)}
               >
                 {action.accept}
               </button>

@@ -8,9 +8,10 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 const dist = path.resolve("dist");
 fs.mkdirSync(path.resolve("src-tauri", "target"), { recursive: true });
-async function setup(browser, errors) {
+async function setup(browser, errors, options = {}) {
   const ctx = await browser.newContext({
     viewport: { width: 1350, height: 880 },
+    ...options,
   });
   const page = await ctx.newPage();
   const vault = new Map();
@@ -117,6 +118,7 @@ async function setup(browser, errors) {
           }
           if (!method) {
             window.decision = { key, ...data };
+            (window.decisions ??= []).push(window.decision);
             return;
           }
           if (method === "initialized") return;
@@ -240,6 +242,20 @@ async function setup(browser, errors) {
             window.actual = params.threadId;
             if (window.hold) return;
           }
+          if (method === "thread/read" && window.readTail) {
+            result.thread.turns.push(window.readTail);
+            if (window.readTail.status === "inProgress")
+              result.thread.status.type = "active";
+          }
+          if (method === "thread/resume" && window.resumeTail)
+            result.thread.turns = [
+              {
+                id: "prev",
+                status: "completed",
+                items: [{ type: "agentMessage", text: params.threadId }],
+              },
+              window.resumeTail,
+            ];
           if (!result) throw Error("unexpected: " + cmd + method);
           window.dispatch(key, { id, result });
         }
@@ -396,7 +412,7 @@ async function run() {
       await page.locator(".taskLine[data-kind=approval]").count(),
       2,
     );
-    await shot("alpha21-approvals");
+    await shot("alpha22-approvals");
     await page
       .locator(".taskLine[data-kind=approval]")
       .filter({ hasText: "主账号" })
@@ -496,7 +512,7 @@ async function run() {
     await click(".taskButton");
     await page.waitForSelector(".taskLine.failed");
     assert.equal(await page.locator(".taskLine[data-kind]").count(), 3);
-    await shot("alpha21-tasks-dark");
+    await shot("alpha22-tasks-dark");
     await page
       .locator(".filterTabs button")
       .filter({ hasText: "异常" })
@@ -511,7 +527,7 @@ async function run() {
     const today = page.locator('[data-period="today"] b');
     assert.equal(await today.textContent(), "1,800");
     assert.match(await page.locator(".statMetrics").innerText(), /50%/);
-    await shot("alpha21-usage-small");
+    await shot("alpha22-usage-small");
     await page.locator('[aria-label="统计账号"]').selectOption("a");
     assert.equal(await today.textContent(), "1,400");
     await page.locator('[aria-label="统计账号"]').selectOption("b");
@@ -521,7 +537,7 @@ async function run() {
     await page.setViewportSize({ width: 1350, height: 880 });
     await click(".usageButton");
     await page.waitForSelector(".timeCard");
-    await shot("alpha21-usage");
+    await shot("alpha22-usage");
     assert.equal(
       await page.evaluate(
         () =>
@@ -554,7 +570,7 @@ async function run() {
     );
     await page.setViewportSize({ width: 900, height: 640 });
     await page.locator(".remoteUsage").scrollIntoViewIfNeeded();
-    await shot("alpha21-remote");
+    await shot("alpha22-remote");
     await page.setViewportSize({ width: 1350, height: 880 });
     await page
       .locator(".filterTabs button")
@@ -564,7 +580,7 @@ async function run() {
     await page.locator(".heatGrid button").last().focus();
     assert.match(await page.locator(".heatFoot").innerText(), /1,800/);
     await page.locator(".methodNote summary").click();
-    await shot("alpha21-stats-detail");
+    await shot("alpha22-stats-detail");
     const readRows = () =>
       page.evaluate(
         () =>
@@ -719,8 +735,8 @@ async function run() {
     );
 
     await ctx.close();
-    async function check(name, runCase) {
-      const state = await setup(browser, errors);
+    async function check(name, runCase, options) {
+      const state = await setup(browser, errors, options);
       try {
         await runCase(state);
         assert.deepEqual(errors, []);
@@ -1015,7 +1031,7 @@ async function run() {
           );
         }
         await page.screenshot({
-          path: path.join("src-tauri", "target", "alpha21-small-stress.png"),
+          path: path.join("src-tauri", "target", "alpha22-small-stress.png"),
         });
         await target.locator(".paneStop").click();
         assert.deepEqual(
@@ -1372,6 +1388,7 @@ async function run() {
       assert.equal(await page.inputValue("textarea"), "local-only prompt");
     });
     assert.deepEqual(errors, []);
+    await require("./recovery.cjs")(check);
     console.log("Desktop smoke passed");
   } finally {
     await browser.close();

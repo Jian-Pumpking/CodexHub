@@ -57,6 +57,10 @@ import "./center.css";
 import "./panes.css";
 import { Workspace, Logo, colors, letter } from "./Workspace";
 import { ProjectLinks, choosePair } from "./projects";
+import { DraftStore } from "./drafts";
+import { Journal } from "./journal";
+import { SessionTrace } from "./trace";
+import { clearThreadTickets } from "./threadLock";
 
 import { loadProfiles, ProfileWriter, ownerHash, preference } from "./profiles";
 const ActivityCenter = lazy(() => import("./ActivityCenter"));
@@ -219,6 +223,33 @@ async function save() {
   }
 }
 for (const p of profiles) accounts.set(p.key, new Account(p, save));
+let cleanupPending = false;
+let cleaning = false;
+const cleanupWarning =
+  "账号已移除，部分本机数据尚未清理。可重试清理，工作台下次启动时也会继续。";
+async function eraseAccountData(key: string, owner?: string) {
+  if (owner) {
+    await new Journal(changed).clear(owner);
+    new DraftStore(localStorage, owner).clear();
+    clearThreadTickets(owner, localStorage);
+    links.load(localStorage);
+    links.forget(localStorage, owner);
+  }
+  await SessionTrace.erase(key);
+}
+async function retryCleanup() {
+  if (cleaning) return;
+  cleaning = true;
+  try {
+    cleanupPending = !(await writer.retryRemovals(eraseAccountData));
+  } catch {
+    config.warning ||= "无法核对移除记录，请检查本机存储。";
+  } finally {
+    cleaning = false;
+    changed();
+  }
+}
+void retryCleanup();
 function resetTime(seconds?: number) {
   if (!seconds || !Number.isFinite(seconds)) return "";
   return new Date(seconds * 1000).toLocaleString("zh-CN", {
@@ -541,6 +572,7 @@ function App() {
         changed();
       }
       for (const v of accounts.values()) {
+        if (e.newValue) v.syncThread(e.key);
         v.syncDrafts(e.key);
         if (v.trace.sync(e.key)) changed();
       }
@@ -836,6 +868,7 @@ function App() {
     const v = accounts.get(edit.key)!;
     if (
       !v ||
+      pending ||
       v.bindingConflict ||
       v.removedElsewhere ||
       v.busy ||
@@ -850,21 +883,32 @@ function App() {
       )
     )
       return;
+    setProblem("");
     setPhase("disconnect");
     try {
-      if (v.profile.ownerHash) await v.journal.clear(v.profile.ownerHash);
-      if (v.profile.ownerHash) v.clearDrafts();
-      if (v.profile.ownerHash) links.forget(localStorage, v.profile.ownerHash);
-    } catch {
-      setProblem("无法清除本机数据，请检查存储后重试。");
+      const cleared = await writer.remove(v.profile, async (key, owner) => {
+        v.retireProfile();
+        await Promise.all([
+          v.close(),
+          v.draftsSettled,
+          v.trace.settled(),
+          v.journal.settled,
+        ]);
+        await eraseAccountData(key, owner);
+      });
+      if (!cleared) cleanupPending = true;
+    } catch (e) {
+      setProblem(
+        e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+          ? e.message
+          : "账号配置保存失败，未清理本机数据。请检查存储空间后重试。",
+      );
       return;
     } finally {
       setPhase("idle");
     }
-    void v.close();
-    v.trace.clear();
     accounts.delete(v.key);
-    await Promise.all([save(), v.trace.settled()]);
+    synchronizeProfiles();
     if (v === a) setKey([...accounts.keys()][0]);
     if (pair.includes(v.key)) {
       setPair([]);
@@ -921,7 +965,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 21</span>
+        <span className="alpha">Alpha 22</span>
         <div className="grow" />
         <button
           className="splitSwitch"
@@ -1331,7 +1375,10 @@ function App() {
                 select(v.key);
               }
             }}
-            warning={v === a ? config.warning : ""}
+            warning={
+              v === a ? (cleanupPending ? cleanupWarning : config.warning) : ""
+            }
+            retryCleanup={v === a && cleanupPending ? retryCleanup : undefined}
             clearWarning={() => {
               config.warning = "";
               changed();
@@ -1816,7 +1863,9 @@ function App() {
                     </button>
                     <div className="tools">
                       <button
-                        disabled={accounts.size === 1 || editing.busy}
+                        disabled={
+                          accounts.size === 1 || editing.busy || pending
+                        }
                         onClick={remove}
                       >
                         <Trash2 />

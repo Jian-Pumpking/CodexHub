@@ -33,7 +33,7 @@ type Navigation = (
   thread: string,
   chat?: Conversation,
 ) => void;
-type Kind = Outcome | "running" | "approval" | "pending" | "unsent";
+type Kind = Outcome | "running" | "remote" | "approval" | "pending" | "unsent";
 type Row = {
   account: Account;
   thread: string;
@@ -45,6 +45,7 @@ type Row = {
 type Filter = "全部" | "执行中" | "待审批" | "异常" | "已完成" | "已停止";
 const icons = {
   running: Activity,
+  remote: Activity,
   approval: ShieldCheck,
   pending: Clock3,
   unsent: CircleAlert,
@@ -54,6 +55,7 @@ const icons = {
 };
 const labels = {
   running: "执行中",
+  remote: "其他窗口处理中",
   approval: "待审批",
   pending: "待核对",
   unsent: "未发送",
@@ -63,7 +65,7 @@ const tabs: Filter[] = ["全部", "执行中", "待审批", "异常", "已完成
 function category(kind: Kind): Filter {
   if (kind === "failed" || kind === "pending" || kind === "unsent")
     return "异常";
-  return kind === "running"
+  return kind === "running" || kind === "remote"
     ? "执行中"
     : kind === "approval"
       ? "待审批"
@@ -90,6 +92,10 @@ function liveRows(group: Account[]) {
       });
     }
     for (const c of new Set([chat, ...account.cache.values()])) {
+      if (account.ready && c.otherWindow) {
+        live.push({ account, thread: c.id, chat: c, kind: "remote" });
+        continue;
+      }
       if (
         account.ready &&
         c.sendError &&

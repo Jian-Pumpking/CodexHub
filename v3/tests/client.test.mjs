@@ -2413,7 +2413,7 @@ async function expireSubmission(a, thread, before) {
   return calls;
 }
 
-test("a late start event or reply reattaches a timed-out submission without resending", async () => {
+test("a late start notification stays tentative until its RPC reply reattaches the exact turn", async () => {
   for (const event of [true, false]) {
     const a = account();
     const history = {
@@ -2439,7 +2439,12 @@ test("a late start event or reply reattaches a timed-out submission without rese
       notify(a, "turn/started", { turn });
       assert.equal(a.turn, "");
       await new Promise((resolve) => setImmediate(resolve));
-    } else a.receive({ id: calls[0].id, result: { turn } });
+      assert.equal(a.chat.pendingCheck.candidate, "late");
+      assert.equal(a.turn, "");
+      assert.ok(a.sendBlocked);
+      await a.stop();
+    }
+    a.receive({ id: calls[0].id, result: { turn } });
     assert.equal(a.turn, "late");
     assert.ok(!a.chat.pendingCheck);
     await a.send();
@@ -2902,7 +2907,7 @@ test("positive weekly quota and personal cap survive sparse reads and retain obs
   assert.equal(available(a), true);
 });
 
-test("after timeout a repeated prompt needs exactly one new matching turn beyond the known history", async () => {
+test("a single new matching prompt after timeout is only a candidate and cannot consume the draft", async () => {
   const turn = (id) => ({
     id,
     status: "completed",
@@ -2910,7 +2915,7 @@ test("after timeout a repeated prompt needs exactly one new matching turn beyond
   });
   const old = turn("old"),
     fresh = turn("fresh");
-  for (const [turns, completed] of [
+  for (const [turns, candidate] of [
     [[old], false],
     [[turn("different"), fresh], false],
     [[old, old], false],
@@ -2932,11 +2937,13 @@ test("after timeout a repeated prompt needs exactly one new matching turn beyond
     notify(a, "turn/completed", { turn: old });
     assert.ok(a.chat.pendingCheck.idle);
     assert.equal(
-      a.chat.pendingCheck.note.includes("已找到完成记录"),
-      completed,
+      a.chat.pendingCheck.candidate,
+      candidate ? "fresh" : undefined,
     );
+    assert.doesNotMatch(a.chat.pendingCheck.note, /已找到完成记录/);
     await a.reviewSubmission();
-    assert.equal(a.chat.draft, completed ? "" : "once");
+    assert.equal(a.chat.draft, "once");
+    assert.equal(a.journal.count, 0);
   }
 });
 test("an old pending record with no baseline cannot consume a matching prompt", async () => {
@@ -3807,6 +3814,13 @@ test("a verified new thread survives exhaustion and retry without a second start
     ["thread/start", "account/rateLimits/read", "turn/start"],
   );
   assert.equal(calls.at(-1).params.threadId, "id1");
+  tokens(a, "ack", sampleUsage(1500, 300, 320), "id1");
+  notify(a, "turn/completed", {
+    threadId: "id1",
+    turn: { id: "ack", status: "completed" },
+  });
+  assert.equal(a.journal.entries[0].counts.totalTokens, 1500);
+  assert.ok(!a.journal.entries[0].partial);
 });
 
 test("cross-window field merges preserve another tab's binding, encryption and removals", async () => {
@@ -4239,4 +4253,641 @@ test("file approvals use current item paths and cannot accept a stale file list"
     item: { id: "x", type: "fileChange", changes: [] },
   });
   assert.equal(a.approvalAction(request).allowed, false);
+});
+
+test("a changed then restored approval invalidates both decisions made against the original version", async () => {
+  const a = account();
+  prepare(a);
+  const calls = replyOn(a, (p) =>
+    p.method === "turn/start" ? { turn: { id: "t" } } : undefined,
+  );
+  await a.send();
+  const patch = (path) =>
+    notify(a, "item/fileChange/patchUpdated", {
+      turnId: "t",
+      itemId: "file",
+      changes: [{ kind: { type: "add" }, path }],
+    });
+  patch("D:/src/a");
+  const req = {
+    id: 711,
+    method: "item/fileChange/requestApproval",
+    params: { threadId: "thread", turnId: "t", itemId: "file" },
+  };
+  a.receive(req);
+  const revision = a.approvalRevision,
+    details = a.approvalAction(req).details;
+  patch("D:/src/b");
+  patch("D:/src/a");
+  assert.equal(a.approvalAction(req).details, details);
+  for (const allow of [true, false])
+    await a.decide(allow, req, details, revision);
+  assert.equal(calls.length, 1);
+  await a.decide(false, req, details, a.approvalRevision);
+  assert.equal(calls.at(-1).result.decision, "decline");
+});
+
+const pendingHistory = (turns = [], type = "idle") => ({
+  id: "thread",
+  cwd: "D:/src",
+  status: { type },
+  turns,
+});
+const matchingTurn = (id, status = "inProgress") => ({
+  id,
+  status,
+  items: [{ type: "userMessage", content: [{ type: "text", text: "once" }] }],
+});
+test("a conflicting late receipt suspends control and rechecks the exact ID before replaying any approvals", async () => {
+  await withMemoryStorage(async () => {
+    const a = account(),
+      other = matchingTurn("other-window"),
+      own = matchingTurn("confirmed");
+    const history = pendingHistory([other], "active");
+    const calls = await expireSubmission(a, history, []);
+    const id = calls[0].id;
+    assert.equal(a.chat.pendingCheck.candidate, other.id);
+    a.receive(approvalFor(other.id, 901));
+    await a.decide(true);
+    await a.stop();
+    assert.equal(a.turn, "");
+    a.receive({ id, result: { turn: own } });
+    a.receive(approvalFor(own.id, 902));
+    await tick();
+    assert.equal(a.chat.pendingCheck.conflict, true);
+    assert.equal(a.chat.pendingCheck.turnId, own.id);
+    assert.equal(a.approval.length, 0);
+    assert.equal(calls.filter((p) => p.method === "thread/read").length, 2);
+    assert.ok(calls.some((p) => p.id === 901 && p.error?.code === -32601));
+    await a.decide(true);
+    await a.stop();
+    await a.send();
+    assert.ok(
+      !calls.some((p) => p.method === "turn/interrupt" || p.result?.decision),
+    );
+    history.turns.push(own);
+    await a.checkSubmission();
+    assert.equal(a.turn, "");
+    other.status = "completed";
+    await a.checkSubmission();
+    assert.equal(a.turn, own.id);
+    assert.deepEqual(
+      a.approval.map((r) => r.id),
+      [902],
+    );
+    await a.decide(true);
+    write = (p) => {
+      calls.push(p);
+      if (p.method) a.receive({ id: p.id, result: { data: [] } });
+    };
+    await a.stop();
+    assert.equal(calls.at(-1).params.turnId, own.id);
+    notify(a, "turn/completed", { turn: { ...own, status: "completed" } });
+    await tick();
+    assert.ok(!a.busy);
+    assert.deepEqual(
+      calls.filter((p) => p.result?.decision).map((p) => p.id),
+      [902],
+    );
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+    const output = a.trace.export();
+    assert.doesNotMatch(output, /once|echo mock|D:\/src/);
+    const rows = JSON.parse(output).events;
+    for (const [event, turnId] of [
+      ["candidate", other.id],
+      ["late_response", own.id],
+      ["turn_conflict", own.id],
+      ["accepted", own.id],
+      ["after", own.id],
+    ])
+      assert.ok(
+        rows.some((row) => row.event === event && row.turnId === turnId),
+        event,
+      );
+    assert.ok(
+      !rows.some((row) => row.event === "accepted" && row.turnId === other.id),
+    );
+  });
+});
+test("late success after review locks the original chat, including after switching, and preserves edits", async () => {
+  for (const next of ["once", "edited draft"])
+    for (const switched of [true, false]) {
+      const a = account(),
+        b = account("B"),
+        history = pendingHistory();
+      const calls = await expireSubmission(a, history, []);
+      const c = a.chat;
+      await a.reviewSubmission();
+      assert.equal(c.draft, "once");
+      if (next !== "once") c.draft = next;
+      if (switched) a.fresh("D:/another");
+      const late = matchingTurn("late");
+      a.receive({ id: calls[0].id, result: { turn: late } });
+      assert.equal(c.pendingCheck.turnId, "late");
+      assert.equal(c.draft, next);
+      assert.ok(!b.sendBlocked);
+      history.turns = [late];
+      if (switched) {
+        assert.ok(!a.sendBlocked && a.chat !== c);
+        await a.open({ id: c.id, cwd: c.dir });
+      }
+      assert.ok(a.sendBlocked);
+      await a.send();
+      await a.checkSubmission();
+      assert.equal(c.pendingCheck.idle, false);
+      late.status = "completed";
+      await a.checkSubmission();
+      await a.reviewSubmission();
+      assert.ok(!a.sendBlocked);
+      assert.equal(c.draft, next === "once" ? "" : next);
+      assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+    }
+});
+test("a stale idle result cannot release a submission after the matching late response", async () => {
+  const a = account(),
+    history = pendingHistory();
+  const calls = await expireSubmission(a, history, []);
+  let unblock;
+  write = (p) => {
+    unblock = () => a.receive({ id: p.id, result: { thread: history } });
+  };
+  const review = a.reviewSubmission();
+  a.receive({ id: calls[0].id, result: { turn: matchingTurn("mine") } });
+  unblock();
+  await review;
+  assert.ok(a.busy && a.turn === "mine" && !a.chat.pendingCheck);
+});
+test("a late response received while another task runs never takes it over", async () => {
+  const a = account(),
+    history = pendingHistory();
+  const calls = await expireSubmission(a, history, []);
+  await a.reviewSubmission();
+  replyOn(a, (p) =>
+    p.method === "thread/resume"
+      ? setupThread("thread")
+      : p.method === "turn/start"
+        ? { turn: matchingTurn("next") }
+        : { data: [] },
+  );
+  a.chat.draft = "next";
+  await a.send();
+  a.receive({ id: calls[0].id, result: { turn: matchingTurn("older") } });
+  assert.equal(a.turn, "next");
+  notify(a, "turn/completed", { turn: matchingTurn("next", "completed") });
+  assert.ok(!a.busy && a.sendBlocked && a.chat.pendingCheck.turnId === "older");
+});
+test("recovered latest usage denial triggers a new quota read and ignores an unconfirmed balance", async () => {
+  for (const confirmed of [true, false]) {
+    const a = account(),
+      history = pendingHistory();
+    a.usage.update({ primary: { usedPercent: 32 } }, true, true);
+    const calls = await expireSubmission(a, history, []);
+    const denied = {
+      ...matchingTurn("denied", "failed"),
+      error: { codexErrorInfo: "usageLimitExceeded" },
+    };
+    if (confirmed)
+      a.receive({ id: calls[0].id, result: { turn: matchingTurn("denied") } });
+    if (confirmed) {
+      await a.close();
+      a.ready = true;
+      a.epoch = "new";
+    }
+    history.turns = [denied];
+    let allowed;
+    const check = replyOn(a, (p) =>
+      p.method === "thread/read"
+        ? { thread: history }
+        : p.method === "account/rateLimits/read"
+          ? {
+              ordinaryUsageAllowed: allowed,
+              rateLimits: { primary: { usedPercent: 32 } },
+            }
+          : { data: [] },
+    );
+    await a.checkSubmission();
+    await tick();
+    assert.ok(a.quotaBlocked);
+    await a.reviewSubmission();
+    await a.send();
+    assert.equal(
+      check.filter((p) => p.method === "account/rateLimits/read").length,
+      1,
+    );
+    assert.ok(a.quotaBlocked && a.sendBlocked);
+    assert.equal(a.chat.draft, "once");
+    assert.equal(
+      a.journal.entries[0]?.failure,
+      confirmed ? "quota" : undefined,
+    );
+    assert.ok(!check.some((p) => p.method === "turn/start"));
+    await a.pollQuota(Date.now() + 301000);
+    assert.ok(
+      a.quotaBlocked,
+      "an unqualified periodic balance is still not confirmation",
+    );
+    allowed = true;
+    await a.refreshQuota();
+    assert.equal(a.quota, 68);
+    assert.ok(!a.sendBlocked);
+  }
+});
+test("a named Codex period cannot recover through a different service or missing duration", async () => {
+  const a = account();
+  const snap = (limitId, windowDurationMins, usedPercent = 30) => ({
+    limitId,
+    primary: { windowDurationMins, usedPercent },
+  });
+  a.usage.update(snap("codex", 10080, 100), true, true);
+  replyOn(a, () => ({
+    rateLimits: snap(undefined, 10080),
+    rateLimitsByLimitId: { other: snap("other", 10080) },
+    ordinaryUsageAllowed: true,
+  }));
+  await a.refreshQuota();
+  assert.ok(a.quotaBlocked && a.quotaError);
+  for (const data of [
+    snap("other", 10080),
+    snap("codex", null),
+    snap("codex", undefined),
+    snap("codex", 300),
+  ]) {
+    replyOn(a, () => ({ rateLimits: data, ordinaryUsageAllowed: true }));
+    await a.refreshQuota();
+    assert.ok(a.quotaBlocked && a.quota === 0);
+  }
+  replyOn(a, () => ({
+    rateLimits: snap("other", 10080),
+    rateLimitsByLimitId: {
+      codex: {
+        limitId: "codex",
+        primary: { windowDurationMins: 300, usedPercent: 20 },
+        secondary: { windowDurationMins: 10080, usedPercent: 30 },
+      },
+    },
+    ordinaryUsageAllowed: true,
+  }));
+  await a.refreshQuota();
+  assert.equal(a.quota, 70);
+});
+
+test("an empty historical thread or a native takeover never implies a zero token baseline", async () => {
+  for (const takeover of [true, false]) {
+    const a = account();
+    const entry = { id: "thread", cwd: "D:/src" };
+    const history = { ...entry, turns: [], status: { type: "idle" } };
+    const calls = replyOn(a, (p) => {
+      if (p.method === "thread/start") {
+        a.usage.exhaust();
+        return setupThread("thread");
+      }
+      if (p.method === "thread/resume") return setupThread("thread");
+      if (p.method === "thread/read") return { thread: history };
+      if (p.method === "turn/start") return { turn: { id: "mine" } };
+      return { data: [] };
+    });
+    if (takeover) {
+      a.fresh(entry.cwd);
+      a.chat.draft = "first";
+      await a.send();
+      assert.ok(a.chat.firstTurnUnused);
+      a.usage.update({ primary: { usedPercent: 10 } }, true, true);
+      notify(a, "thread/closed", {});
+      native = () => {};
+      await a.openNative();
+      assert.ok(!a.chat.firstTurnUnused);
+    } else a.applyHistory(entry, history);
+    a.chat.draft = "ready";
+    await a.send();
+    assert.equal(a.turn, "mine");
+    tokens(a, "mine", sampleUsage(1500, 300, 320));
+    notify(a, "turn/completed", { turn: { id: "mine", status: "completed" } });
+    assert.ok(a.journal.entries[0].partial);
+    assert.equal(a.journal.entries[0].counts.totalTokens, 320);
+    assert.equal(
+      calls.filter((p) => p.method === "thread/start").length,
+      +takeover,
+    );
+  }
+});
+test("dismissing the native banner does not erase a per-thread requirement to read missing history", async () => {
+  const a = account(),
+    entry = { id: "thread", cwd: "D:/src" };
+  const old = { id: "old", status: "completed", items: [] },
+    reply = {
+      id: "native",
+      status: "completed",
+      items: [{ id: "out", type: "agentMessage", text: "added" }],
+    };
+  a.applyHistory(entry, { ...entry, turns: [old] });
+  native = () => {};
+  await a.openNative();
+  const c = a.chat;
+  a.nativeThread = null;
+  assert.ok(c.needsHistorySync);
+  c.draft = "keep";
+  const calls = replyOn(a, (p) =>
+    p.method === "thread/resume"
+      ? setupThread("thread")
+      : { thread: { ...entry, turns: [old, reply] } },
+  );
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/resume", "thread/read"],
+  );
+  assert.equal(c.messages.at(-1).text, "added");
+  assert.equal(c.draft, "keep");
+  assert.ok(!c.needsHistorySync);
+});
+test("same tail ID with a changed status or visible reply must be reviewed before sending", async () => {
+  for (const [status, text] of [
+    ["inProgress", "final"],
+    ["completed", "partial"],
+    ["inProgress", "partial"],
+  ]) {
+    const a = account(),
+      entry = { id: "thread", cwd: "D:/src" };
+    const tail = (s, x) => ({
+      id: "tail",
+      status: s,
+      items: [{ id: "item", type: "agentMessage", text: x }],
+    });
+    a.applyHistory(entry, { ...entry, turns: [tail(status, text)] });
+    a.chat.draft = "next";
+    const calls = replyOn(a, (p) =>
+      p.method === "thread/resume"
+        ? setupThread("thread", {
+            thread: { ...entry, turns: [tail("completed", "final")] },
+          })
+        : { turn: { id: "followup" } },
+    );
+    await a.send();
+    assert.equal(a.turn, "");
+    assert.equal(a.chat.messages.at(-1).text, "final");
+    assert.equal(a.chat.draft, "next");
+    assert.match(a.chat.sendError, /已同步/);
+    await a.send();
+    assert.equal(a.turn, "followup");
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+  }
+});
+test("pre-ack progress bursts cannot displace a terminal result, quota error or revocation", async () => {
+  for (const n of [255, 256, 257, 2500])
+    for (const coalesce of [true, false]) {
+      const a = account();
+      prepare(a);
+      const calls = replyOn(a, (p) =>
+        p.method === "thread/list" ? { data: [] } : undefined,
+      );
+      const sending = a.send();
+      await tick();
+      a.receive(approvalFor("mine", 234));
+      notify(a, "serverRequest/resolved", { requestId: 234 });
+      for (let i = 0; i < n; i++) {
+        if (coalesce)
+          notify(a, "turn/plan/updated", {
+            turnId: "mine",
+            plan: [{ step: String(i), status: "pending" }],
+          });
+        else
+          notify(a, "item/started", {
+            turnId: "mine",
+            item: { type: "commandExecution", id: "step-" + i },
+          });
+      }
+      assert.ok(a.earlyPackets.length <= (coalesce ? 1 : 256));
+      const result = { id: "mine", status: "failed" };
+      notify(a, "error", {
+        turnId: "mine",
+        willRetry: false,
+        error: { codexErrorInfo: "usageLimitExceeded" },
+      });
+      notify(a, "turn/completed", { turn: result });
+      a.receive({
+        id: calls[0].id,
+        result: { turn: { id: "mine", status: "inProgress" } },
+      });
+      await sending;
+      notify(a, "turn/completed", { turn: result });
+      assert.equal(a.approval.length, 0);
+      assert.ok(!a.busy && a.quotaBlocked);
+      assert.equal(a.journal.count, 1);
+      assert.equal(a.journal.entries[0].failure, "quota");
+      assert.equal(calls.filter((p) => p.method === "thread/list").length, 1);
+      assert.equal(a.earlyPackets.length + a.earlyResults.size, 0);
+      assert.ok(!calls.some((p) => p.id === 234));
+    }
+});
+test("bounded overflow rechecks only the acknowledged ID and tolerates a simultaneous completion", async () => {
+  for (const raced of [true, false]) {
+    const a = account();
+    prepare(a);
+    const calls = replyOn(a, (p) =>
+      p.method === "thread/list" ? { data: [] } : undefined,
+    );
+    const sending = a.send();
+    await tick();
+    for (let i = 0; i < 300; i++)
+      notify(a, "item/started", {
+        turnId: "ack",
+        item: { type: "commandExecution", id: String(i) },
+      });
+    notify(a, "turn/completed", {
+      turn: { id: "foreign", status: "completed" },
+    });
+    a.receive({
+      id: calls[0].id,
+      result: { turn: { id: "ack", status: "inProgress" } },
+    });
+    await sending;
+    const read = calls.find((p) => p.method === "thread/read");
+    assert.equal(read.params.threadId, "thread");
+    assert.ok(a.busy && a.turn === "ack");
+    const turn = {
+      id: "ack",
+      status: "completed",
+      items: [{ id: "ans", type: "agentMessage", text: "hello" }],
+    };
+    if (raced) notify(a, "turn/completed", { turn });
+    a.receive({ id: read.id, result: { thread: pendingHistory([turn]) } });
+    await tick();
+    if (!raced) assert.equal(a.chat.messages.at(-1).text, "hello");
+    assert.ok(!a.busy);
+    assert.equal(a.journal.count, 1);
+    assert.equal(calls.filter((p) => p.method === "thread/list").length, 1);
+  }
+});
+
+test("profile removal rolls back each staging failure and does not start cleanup", async () => {
+  const { ProfileWriter, defaults, loadProfiles, storeProfiles } =
+    await import("../src/profiles.ts");
+  for (const key of [
+    "hubRemoved22:b",
+    "hubProfilesPending",
+    "hubProfilesBackup",
+    "hubProfiles",
+  ]) {
+    const s = fakeStorage(),
+      profiles = defaults();
+    profiles[1].ownerHash = "b".repeat(64);
+    storeProfiles(s, profiles);
+    const writer = new ProfileWriter(profiles);
+    const set = s.setItem,
+      old = [...s.map.entries()];
+    const called = [];
+    s.setItem = (k, v) => {
+      if (k === key) throw Error("full");
+      set(k, v);
+    };
+    await assert.rejects(
+      () => writer.remove(profiles[1], async (...args) => called.push(args), s),
+      /full/,
+    );
+    assert.deepEqual(loadProfiles(s).rows, profiles);
+    assert.deepEqual([...s.map.entries()], old);
+    assert.deepEqual(called, []);
+    s.setItem = set;
+    assert.ok(
+      await writer.remove(
+        profiles[1],
+        async (...args) => {
+          assert.deepEqual(loadProfiles(s).rows, [profiles[0]]);
+          assert.equal(
+            s.getItem("hubProfiles"),
+            s.getItem("hubProfilesBackup"),
+          );
+          called.push(args);
+        },
+        s,
+      ),
+    );
+    assert.deepEqual(called, [["b", profiles[1].ownerHash]]);
+    assert.equal(s.getItem("hubRemoved22:b"), null);
+  }
+});
+test("an interrupted removal resumes under the same owner, never a reused label or the last account", async () => {
+  const { ProfileWriter, defaults, loadProfiles, storeProfiles } =
+    await import("../src/profiles.ts");
+  for (const reused of [false, true]) {
+    const s = fakeStorage(),
+      profiles = defaults(),
+      owner = "b".repeat(64);
+    profiles[1].ownerHash = owner;
+    storeProfiles(s, profiles);
+    const writer = new ProfileWriter(profiles);
+    assert.equal(
+      await writer.remove(
+        profiles[1],
+        async () => {
+          throw Error("database unavailable");
+        },
+        s,
+      ),
+      false,
+    );
+    assert.equal(s.getItem("hubRemoved22:b"), owner);
+    const remaining = loadProfiles(s).rows;
+    assert.deepEqual(remaining, [profiles[0]]);
+    await assert.rejects(
+      () => writer.remove(profiles[0], async () => assert.fail(), s),
+      /至少保留/,
+    );
+    await assert.rejects(() => writer.write(profiles, s), /清理/);
+    if (reused)
+      storeProfiles(s, [
+        profiles[0],
+        { ...profiles[1], ownerHash: "c".repeat(64) },
+      ]);
+    const next = new ProfileWriter(loadProfiles(s).rows);
+    const cleaned = [];
+    for (let i = 0; i < 2; i++)
+      assert.ok(
+        await next.retryRemovals(async (...args) => cleaned.push(args), s),
+      );
+    assert.deepEqual(cleaned, reused ? [] : [["b", owner]]);
+    assert.equal(s.getItem("hubRemoved22:b"), null);
+  }
+});
+test("a profile removal cannot follow an identity change or undo another window's edits", async () => {
+  const { ProfileWriter, defaults, loadProfiles, storeProfiles } =
+    await import("../src/profiles.ts");
+  const s = fakeStorage(),
+    profiles = defaults(),
+    writer = new ProfileWriter(profiles);
+  const newer = defaults();
+  newer[0].name = "renamed";
+  newer[1].ownerHash = "b".repeat(64);
+  storeProfiles(s, newer);
+  await assert.rejects(
+    () => writer.remove(profiles[1], async () => assert.fail(), s),
+    /身份/,
+  );
+  assert.deepEqual(loadProfiles(s).rows, newer);
+  await writer.remove(newer[1], async () => {}, s);
+  assert.deepEqual(loadProfiles(s).rows, [newer[0]]);
+});
+
+test("a manually retyped identical prompt after release survives a late success", async () => {
+  const a = account(),
+    history = pendingHistory();
+  const calls = await expireSubmission(a, history, []);
+  await a.reviewSubmission();
+  a.chat.draft = "revised";
+  a.chat.draft = "once";
+  const turn = matchingTurn("late", "completed");
+  history.turns = [turn];
+  a.receive({ id: calls[0].id, result: { turn } });
+  await a.checkSubmission();
+  await a.reviewSubmission();
+  assert.equal(a.chat.draft, "once");
+  assert.ok(!a.sendBlocked);
+});
+
+test("an exact terminal receipt frees only the account while conflicting history is active", async () => {
+  for (const order of [
+    "event-before",
+    "event-after",
+    "terminal-reply",
+    "history-only",
+  ]) {
+    const a = account(),
+      candidate = matchingTurn("foreign"),
+      own = matchingTurn("mine", "completed");
+    const history = pendingHistory([candidate], "active");
+    const calls = await expireSubmission(a, history, []);
+    const end = () => notify(a, "turn/completed", { turn: own });
+    a.receive(approvalFor("mine", 906));
+    if (order === "event-before") end();
+    if (order === "history-only") history.turns.push(own);
+    a.receive({
+      id: calls[0].id,
+      result: { turn: order === "terminal-reply" ? own : matchingTurn("mine") },
+    });
+    if (order === "event-after") end();
+    await tick();
+    assert.ok(!a.busy && !a.turn && a.sendBlocked, order);
+    assert.equal(a.approval.length, 0);
+    assert.equal(a.chat.pendingCheck.turnId, "mine");
+    assert.ok(!a.chat.pendingCheck.idle);
+    assert.equal(a.journal.count, 1);
+    assert.equal(a.journal.entries[0].turn, "mine");
+    await a.decide(true);
+    await a.stop();
+    await a.send();
+    assert.ok(
+      !calls.some((p) => p.result?.decision || p.method === "turn/interrupt"),
+    );
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+    const original = a.chat;
+    a.fresh("D:/other");
+    assert.ok(!a.busy && !a.sendBlocked);
+    history.turns = [{ ...candidate, status: "completed" }, own];
+    history.status.type = "idle";
+    await a.open({ id: original.id, cwd: original.dir });
+    await a.checkSubmission();
+    await a.reviewSubmission();
+    assert.ok(!a.sendBlocked);
+    assert.equal(a.journal.count, 1);
+  }
 });
