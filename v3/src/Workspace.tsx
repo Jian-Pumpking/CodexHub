@@ -218,7 +218,7 @@ export function Workspace({
   blocked: boolean;
   panel: boolean;
   show: (value: boolean) => void;
-  enter: (v: Account) => void;
+  enter: (v: Account, verify?: boolean) => void;
   switchPane: (v: Account) => void;
   dialog: (name: string) => void;
   choose: () => void;
@@ -230,7 +230,8 @@ export function Workspace({
   inputMap: Map<Account, HTMLTextAreaElement>;
 }) {
   const c = a.chat,
-    approval = a.approval[0];
+    approval = a.approval[0],
+    action = approval && a.approvalAction(approval);
   const overview = () => dialog("账号管理");
   const writers = a.otherWriters;
   const [jump, setJump] = useState(false);
@@ -294,6 +295,31 @@ export function Workspace({
       input.current.style.height = input.current.scrollHeight + "px";
     }
   }, [c, c.draft, a.ready]);
+  if (a.hideHistory)
+    return (
+      <div
+        className={"workspace identityGuard" + (active ? " focused" : "")}
+        role="region"
+        aria-label={a.profile.name + "工作区"}
+        inert={blocked}
+        onPointerDownCapture={activate}
+        onFocusCapture={activate}
+      >
+        <ShieldCheck />
+        <h2>{a.profile.name} · 身份待确认</h2>
+        <p>{a.error || "请重新确认原账号后查看会话和草稿。"}</p>
+        {!a.bindingConflict && (
+          <button
+            className="primary"
+            disabled={a.busy}
+            onClick={() => void enter(a, true)}
+          >
+            {a.busy ? "核对中…" : "核对账号"}
+          </button>
+        )}
+        <button onClick={overview}>账号管理</button>
+      </div>
+    );
   return (
     <div
       className={
@@ -351,16 +377,27 @@ export function Workspace({
               {a.quota}%
             </button>
           )}
-          <button
-            title="在此栏新建会话"
-            disabled={!a.ready || a.busy}
-            onClick={() => {
-              a.fresh(c.dir);
-              input.current?.focus();
-            }}
-          >
-            <Plus />
-          </button>
+          {a.turn ? (
+            <button
+              className="paneStop"
+              aria-label={"停止" + a.profile.name + "当前任务"}
+              title="停止本栏任务"
+              onClick={() => void a.stop()}
+            >
+              <Square />
+            </button>
+          ) : (
+            <button
+              title="在此栏新建会话"
+              disabled={!a.ready || a.busy}
+              onClick={() => {
+                a.fresh(c.dir);
+                input.current?.focus();
+              }}
+            >
+              <Plus />
+            </button>
+          )}
         </div>
       )}
       <header>
@@ -685,6 +722,47 @@ export function Workspace({
               <ArrowDown />
             </button>
           )}
+          {approval && (
+            <div className="approval">
+              <strong title={a.email}>
+                {action.label}
+                {" · " + a.profile.name}
+                {a.approval.length > 1 && "（共 " + a.approval.length + " 项）"}
+              </strong>
+              <pre>
+                {[
+                  action.details,
+                  !action.allowed &&
+                    "缺少可核对的操作内容，请拒绝并在原生窗口确认。",
+                ]
+                  .filter(Boolean)
+                  .join("\n")}
+              </pre>
+              {a.approvalError && (
+                <div role="alert" className="error">
+                  {a.approvalError}
+                </div>
+              )}
+              <button
+                disabled={!!a.deciding}
+                onClick={(e) => {
+                  if (e.detail <= 1) void a.decide(false, approval);
+                }}
+              >
+                拒绝
+              </button>
+              <button
+                className="primary"
+                disabled={!!a.deciding || !action.allowed}
+                onClick={(e) => {
+                  if (e.detail <= 1)
+                    void a.decide(true, approval, action.details);
+                }}
+              >
+                {action.accept}
+              </button>
+            </div>
+          )}
           <QuotaNotice account={a} limits={limits} enter={enter} />
           {a.draftError && (
             <div className="draftError" role="alert">
@@ -738,49 +816,6 @@ export function Workspace({
                 }}
               >
                 改为只读
-              </button>
-            </div>
-          )}
-          {approval && (
-            <div className="approval">
-              <strong title={a.email}>
-                {approval.method.includes("fileChange")
-                  ? "请求修改文件"
-                  : "请求执行命令"}
-                {" · " + a.profile.name}
-                {a.approval.length > 1 && "（共 " + a.approval.length + " 项）"}
-              </strong>
-              <pre>
-                {[
-                  approval.params.cwd,
-                  approval.params.command,
-                  approval.params.reason,
-                  approval.params.grantRoot,
-                ]
-                  .filter(Boolean)
-                  .join("\n") || "请核对当前任务"}
-              </pre>
-              {a.approvalError && (
-                <div role="alert" className="error">
-                  {a.approvalError}
-                </div>
-              )}
-              <button
-                disabled={!!a.deciding}
-                onClick={(e) => {
-                  if (e.detail <= 1) void a.decide(false, approval);
-                }}
-              >
-                拒绝
-              </button>
-              <button
-                className="primary"
-                disabled={!!a.deciding}
-                onClick={(e) => {
-                  if (e.detail <= 1) void a.decide(true, approval);
-                }}
-              >
-                允许本次
               </button>
             </div>
           )}

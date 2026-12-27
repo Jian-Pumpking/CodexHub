@@ -603,3 +603,57 @@
     width: 176px;
   }
 }
+
+.remoteUsage {
+  margin-top: 12px;
+}
+.remoteUsage h3 {
+  margin-bottom: 4px;
+}
+.remoteUsage small,
+.remoteStats span {
+  color: var(--muted);
+}
+.accountActivity {
+  padding-top: 8px;
+}
+.accountActivity + .accountActivity {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.accountActivity > div:first-child,
+.remoteStats,
+.accountActivity button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.accountActivity > div:first-child {
+  justify-content: space-between;
+}
+.accountActivity b {
+  overflow-wrap: anywhere;
+}
+.accountActivity button {
+  color: var(--accent);
+  font-size: 13px;
+  flex: none;
+}
+.remoteStats {
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  background: var(--side);
+  padding: 10px 14px;
+  border-radius: 10px;
+}
+.remoteStats span {
+  font-size: 12px;
+  flex: 1 1 110px;
+}
+.remoteStats b {
+  display: block;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}

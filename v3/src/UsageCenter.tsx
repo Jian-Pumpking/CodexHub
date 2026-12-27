@@ -20,6 +20,7 @@ import {
   periods,
   failureLabels,
   type TaskRecord,
+  parseAccountUsage,
 } from "./statistics";
 type History = { account: Account; record?: TaskRecord };
 const ranges = {
@@ -263,6 +264,71 @@ function Quotas({ accounts }: { accounts: Account[] }) {
     </section>
   );
 }
+
+function AccountActivity({ account: a }: { account: Account }) {
+  const [data, setData] = useState<ReturnType<typeof parseAccountUsage>>(),
+    [loading, pending] = useState(false),
+    [failure, fail] = useState("");
+  const read = async () => {
+    if (loading) return;
+    pending(true);
+    fail("");
+    try {
+      setData(await a.readAccountUsage());
+    } catch (err) {
+      setData(undefined);
+      fail(err instanceof Error ? err.message : "暂时无法读取，请稍后重试。");
+    } finally {
+      pending(false);
+    }
+  };
+  const metric = (n?: number, unit = "") =>
+    n === undefined ? "—" : number(n) + unit;
+  return (
+    <div className="accountActivity">
+      <div>
+        <b>{a.profile.name}</b>
+        <button
+          aria-label={"读取" + a.profile.name + "的账号用量"}
+          disabled={loading}
+          onClick={() => void read()}
+        >
+          <RefreshCw className={loading ? "spin" : ""} />
+          {loading
+            ? "正在读取…"
+            : failure
+              ? "重试"
+              : data
+                ? "重新读取"
+                : "读取账号用量"}
+        </button>
+      </div>
+      {failure && <small role="status">{failure}</small>}
+      {data && (
+        <div className="remoteStats" role="status">
+          <span>
+            累计 Token<b>{metric(data.lifetimeTokens)}</b>
+          </span>
+          <span>
+            单日最高 Token<b>{metric(data.peakDailyTokens)}</b>
+          </span>
+          <span>
+            连续使用<b>{metric(data.currentStreakDays, " 天")}</b>
+          </span>
+          <span>
+            最长单轮<b>{metric(data.longestRunningTurnSec, " 秒")}</b>
+          </span>
+          {data.latest && (
+            <span>
+              {data.latest.date}
+              <b>{metric(data.latest.tokens, " Token")}</b>
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 export function UsageCenter({
   accounts,
   history,
@@ -429,6 +495,20 @@ export function UsageCenter({
         </section>
       </div>
       <Quotas accounts={accounts} />
+      <section className="statBlock remoteUsage">
+        <h3>
+          <ChartColumn />
+          账号侧用量
+        </h3>
+        <small>
+          按需从 Codex
+          服务读取，不计入上方本机统计。日期以服务返回为准，未报告的数值显示为
+          —。
+        </small>
+        {accounts.map((a) => (
+          <AccountActivity key={a.key + ":" + a.epoch} account={a} />
+        ))}
+      </section>
       <details className="methodNote">
         <summary>查看统计方式</summary>
         <p>

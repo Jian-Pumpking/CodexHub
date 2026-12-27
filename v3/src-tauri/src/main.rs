@@ -300,7 +300,7 @@ fn allowed_request(data: &Value) -> bool {
             | "turn/interrupt",
         ) => true,
         Some("thread/list") => params["currentAccountOnly"] == true,
-        Some("windowsSandbox/readiness") => valid_options(params, &[]),
+        Some("windowsSandbox/readiness" | "account/usage/read") => valid_options(params, &[]),
         Some("model/list") => {
             valid_options(params, &["includeHidden", "cursor", "limit"])
                 && params["includeHidden"] == false
@@ -338,6 +338,22 @@ fn allowed_request(data: &Value) -> bool {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+    #[test]
+    fn only_account_wide_usage_is_accepted() {
+        assert!(allowed_request(
+            &json!({"method":"account/usage/read","params":{}})
+        ));
+        for params in [
+            json!({"threadId":"other"}),
+            json!({"accountId":"other"}),
+            json!({"cwd":"elsewhere"}),
+            Value::Null,
+        ] {
+            assert!(!allowed_request(
+                &json!({"method":"account/usage/read","params":params})
+            ));
+        }
+    }
     #[test]
     fn selection_keeps_sandbox_and_identity_guards() {
         assert!(allowed_request(

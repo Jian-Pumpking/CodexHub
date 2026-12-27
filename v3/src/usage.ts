@@ -120,6 +120,9 @@ export function explain(error: unknown) {
 export class Usage {
   // A different window, a reset timestamp or a push alone cannot lift a denial.
   private exhausted: Snapshot = {};
+  // Slots can change after a plan/routing refresh. An explicit different
+  // duration must not silently grant recovery of a previously denied period.
+  private displaced = new Map<number, { window: WindowUsage; at: number }>();
   private periods: Snapshot = {};
   // Both reads and pushes may report only one period. Keep the other
   // periods and their observation times until there is evidence for each.
@@ -206,9 +209,28 @@ export class Usage {
   }
   private confirmPeriods(q?: Snapshot | null) {
     for (const key of ["primary", "secondary"] as const) {
-      const used = q?.[key]?.usedPercent;
-      if (typeof used === "number" && used >= 0 && used < 100)
-        delete this.exhausted[key];
+      const sample = q?.[key],
+        used = sample?.usedPercent;
+      if (
+        typeof used !== "number" ||
+        !Number.isFinite(used) ||
+        used < 0 ||
+        used >= 100
+      )
+        continue;
+      const duration = sample?.windowDurationMins;
+      if (duration) this.displaced.delete(duration);
+      for (const oldKey of ["primary", "secondary"] as const) {
+        const old = this.exhausted[oldKey];
+        if (!old) continue;
+        const samePeriod =
+          duration && old.windowDurationMins
+            ? duration === old.windowDurationMins
+            : oldKey === key;
+        if (!samePeriod) continue;
+        delete this.exhausted[oldKey];
+        if (oldKey !== key) delete this.periods[oldKey];
+      }
     }
     const cap = q?.individualLimit;
     if (
@@ -227,6 +249,25 @@ export class Usage {
     if (fromRead && !alreadyConfirmed) this.confirmPeriods(q);
     if (this.progress && !fromRead && q)
       this.progress = this.mergeWindows(this.progress, q);
+    for (const key of ["primary", "secondary"] as const) {
+      const old = this.exhausted[key],
+        duration = old?.windowDurationMins;
+      const next = q?.[key];
+      if (
+        old &&
+        duration &&
+        next?.windowDurationMins &&
+        next.windowDurationMins !== duration &&
+        Number.isFinite(next.usedPercent) &&
+        next.usedPercent! >= 0
+      ) {
+        this.displaced.set(duration, {
+          window: old,
+          at: this.observed.get(key) ?? 0,
+        });
+        delete this.exhausted[key];
+      }
+    }
     this.periods = this.mergeWindows(this.periods, q ?? {});
     const incoming = quotaDetails(q);
     for (const key of ["primary", "secondary"] as const) {
@@ -258,6 +299,16 @@ export class Usage {
         at: this.observed.get(key) ?? 0,
         carried: this.carried.has(key),
       });
+    }
+    for (const [duration, held] of this.displaced) {
+      if (
+        [this.exhausted.primary, this.exhausted.secondary].some(
+          (w) => w?.windowDurationMins === duration,
+        )
+      )
+        continue;
+      windows.push(...quotaDetails({ primary: held.window }));
+      this.freshness.push({ at: held.at, carried: true });
     }
     const left = windows.length
       ? Math.min(...windows.map((w) => w.remaining))

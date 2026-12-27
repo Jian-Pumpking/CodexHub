@@ -13,7 +13,13 @@ import {
   Trash2,
   ChartNoAxesCombined,
 } from "lucide-react";
-import { base, title, type Account, type Conversation } from "./client";
+import {
+  base,
+  title,
+  type Account,
+  type Conversation,
+  type Entry,
+} from "./client";
 import { Elapsed, status } from "./MonitorPanel";
 import { NotificationToggle } from "./AccountCenter";
 import { elapsed, outcomes, type Outcome } from "./monitor";
@@ -22,7 +28,11 @@ import { UsageCenter } from "./UsageCenter";
 import "./centers.css";
 
 export type CenterPage = "任务中心" | "用量统计";
-type Navigation = (account: Account, thread: string) => void;
+type Navigation = (
+  account: Account,
+  thread: string,
+  chat?: Conversation,
+) => void;
 type Kind = Outcome | "running" | "approval" | "pending" | "unsent";
 type Row = {
   account: Account;
@@ -64,6 +74,7 @@ function category(kind: Kind): Filter {
 function liveRows(group: Account[]) {
   const live: Row[] = [];
   for (const account of group) {
+    if (account.hideHistory || account.removedElsewhere) continue;
     const chat = account.chat;
     if (
       account.ready &&
@@ -77,10 +88,16 @@ function liveRows(group: Account[]) {
         turn: account.turn,
         kind: account.approval.length ? "approval" : "running",
       });
-    } else if (account.ready && chat.sendError && !chat.pendingCheck) {
-      live.push({ account, thread: chat.id, chat, kind: "unsent" });
     }
     for (const c of new Set([chat, ...account.cache.values()])) {
+      if (
+        account.ready &&
+        c.sendError &&
+        !c.pendingCheck &&
+        (c === chat ? !account.taskSending && !account.turn : !!c.draft)
+      ) {
+        live.push({ account, thread: c.id, chat: c, kind: "unsent" });
+      }
       if (c.pendingCheck)
         live.push({
           account,
@@ -102,12 +119,24 @@ const clock = (t: number) =>
     hour: "2-digit",
     minute: "2-digit",
   });
-function describe(row: Row) {
+function rowModel(row: Row) {
+  if (row.record) return row.record.model;
+  if (
+    row.account.turn &&
+    row.chat === row.account.chat &&
+    !row.chat?.pendingCheck
+  )
+    return row.chat?.task?.model || row.chat?.model || row.chat?.savedModel;
+  return row.chat?.model || row.chat?.savedModel;
+}
+function describe(row: Row, index?: Map<string, Entry>) {
   const { account, chat, thread } = row;
   if (!account.ready)
     return { dir: "", name: "待核对会话", project: "连接后查看" };
   const current = chat ?? account.cache.get(thread);
-  const entry = account.list.find((t) => t.id === thread);
+  const entry = index
+    ? index.get(thread)
+    : account.list.find((t) => t.id === thread);
   const dir = current?.dir || entry?.cwd || "";
   const name = entry ? title(entry) : current?.name || "历史会话";
   const project = base(dir) || "项目未加载";
@@ -119,7 +148,9 @@ function TaskLine({ row, jump }: { row: Row; jump: Navigation }) {
   const { name, dir, project } = describe(row);
   const Icon = icons[kind];
   const running = kind === "running" || kind === "approval";
-  const blocked = a.busy && thread !== a.chat.id;
+  const blocked =
+    a.busy && (thread !== a.chat.id || (!!chat && chat !== a.chat));
+  const model = rowModel(row);
   const task = running && a.turn ? a.chat.task : undefined;
   const more = r?.failure
     ? failureLabels[r.failure]
@@ -153,7 +184,7 @@ function TaskLine({ row, jump }: { row: Row; jump: Navigation }) {
           {r ? clock(r.end) + " · " : ""}
           {code}
           {turn ? " / " + turn.slice(-6) : ""}
-          {r?.model || task?.model ? " · " + (r?.model || task?.model) : ""}
+          {model ? " · " + model : ""}
         </small>
       </div>
       <div className="how">
@@ -182,7 +213,7 @@ function TaskLine({ row, jump }: { row: Row; jump: Navigation }) {
         <button
           disabled={blocked || (!a.ready && a.busy)}
           title={blocked ? "请等待该账号当前任务结束" : action + " · " + code}
-          onClick={() => jump(a, thread)}
+          onClick={() => jump(a, thread, chat)}
         >
           {action}
           <ArrowUpRight />
@@ -223,16 +254,19 @@ function Tasks({
     [page, show] = useState(0);
   const live = liveRows(group);
   const term = query.trim().toLowerCase();
+  const threads = term
+    ? new Map(group.map((a) => [a, new Map(a.list.map((e) => [e.id, e]))]))
+    : undefined;
   const rows = [...live, ...history].filter((r) => {
     if (!term) return true;
-    const { name, dir } = describe(r);
+    const { name, dir } = describe(r, threads?.get(r.account));
     return [
       r.account.profile.name,
       r.thread,
       r.turn,
       name,
       dir,
-      r.record?.model,
+      rowModel(r),
       r.record?.failure && failureLabels[r.record.failure],
     ]
       .join(" ")
@@ -307,7 +341,12 @@ function Tasks({
         )}
         {visible.slice(index * size, index * size + size).map((r) => (
           <TaskLine
-            key={JSON.stringify([r.account.key, r.thread, r.turn, r.kind])}
+            key={JSON.stringify([
+              r.account.key,
+              r.thread || r.chat?.dir,
+              r.turn,
+              r.kind,
+            ])}
             row={r}
             jump={jump}
           />
@@ -348,7 +387,7 @@ export default function ActivityCenter({
   const [selected, select] = useState(""),
     [busy, setBusy] = useState(false);
   const group = accounts.filter((a) => !selected || a.key === selected);
-  const connected = group.filter((a) => a.ready);
+  const connected = group.filter((a) => a.ready && !a.removedElsewhere);
   const changes = JSON.stringify(
     connected.map((a) => [a.key, a.journal.revision]),
   );

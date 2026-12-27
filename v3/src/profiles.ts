@@ -95,3 +95,119 @@ export async function ownerHash(profile: Profile, email: string) {
     n.toString(16).padStart(2, "0"),
   ).join("");
 }
+
+function copyProfiles(rows: Profile[]) {
+  return rows.map((row) => ({ ...row }));
+}
+
+// Only commit fields changed by this window. A stale snapshot cannot add a
+// removed account back or drop an email binding established by another window.
+export function mergeProfiles(
+  base: Profile[],
+  edited: Profile[],
+  disk: Profile[],
+) {
+  const before = new Map(base.map((v) => [v.key, v]));
+  const after = new Map(edited.map((v) => [v.key, v]));
+  const result = new Map(copyProfiles(disk).map((v) => [v.key, v]));
+  for (const [key, prior] of before) {
+    const local = after.get(key),
+      current = result.get(key);
+    if (!current) continue;
+    if (
+      prior.home !== current.home ||
+      (prior.ownerHash && prior.ownerHash !== current.ownerHash)
+    )
+      throw Error("账号绑定已变化，请重新核对。");
+    if (!local) {
+      if (current.ownerHash !== prior.ownerHash)
+        throw Error("账号身份已更新，请重新核对后移除。");
+      result.delete(key);
+      continue;
+    }
+    if (
+      local.home !== prior.home ||
+      (local.ownerHash &&
+        current.ownerHash &&
+        local.ownerHash !== current.ownerHash)
+    )
+      throw Error("登录身份与另一窗口不一致，未覆盖账号。");
+    if (local.ownerHash && !current.ownerHash)
+      current.ownerHash = local.ownerHash;
+    for (const field of ["name", "group", "note", "tags"] as const) {
+      if (local[field] === prior[field]) continue;
+      if (current[field] !== prior[field] && current[field] !== local[field])
+        throw Error("另一窗口已更新该账号，请核对后再编辑。");
+      const value = local[field];
+      if (value !== undefined) current[field] = value;
+      else if (field !== "name") delete current[field];
+    }
+    if (
+      local.saveDrafts !== prior.saveDrafts ||
+      local.encryptDrafts !== prior.encryptDrafts
+    ) {
+      if (
+        (current.saveDrafts !== prior.saveDrafts ||
+          current.encryptDrafts !== prior.encryptDrafts) &&
+        (current.saveDrafts !== local.saveDrafts ||
+          current.encryptDrafts !== local.encryptDrafts)
+      )
+        throw Error("另一窗口已调整草稿设置，请核对后重试。");
+      current.saveDrafts = local.saveDrafts;
+      current.encryptDrafts = local.encryptDrafts;
+    }
+  }
+  for (const [key, row] of after) {
+    if (before.has(key)) continue;
+    if (
+      result.has(key) ||
+      [...result.values()].some(
+        (v) => v.home.toLowerCase() === row.home.toLowerCase(),
+      )
+    )
+      throw Error("另一窗口已添加同一账号目录，请先核对账号。");
+    result.set(key, { ...row });
+  }
+  if (!result.size) throw Error("至少保留一个账号。");
+  return [...result.values()];
+}
+
+export class ProfileWriter {
+  private base: Profile[];
+  private queue = Promise.resolve();
+  private writing = 0;
+  constructor(initial: Profile[]) {
+    this.base = copyProfiles(initial);
+  }
+  get settled() {
+    return this.queue;
+  }
+  get pending() {
+    return this.writing > 0;
+  }
+  synced(rows: Profile[]) {
+    if (!this.pending) this.base = copyProfiles(rows);
+  }
+  write(rows: Profile[], storage?: Storage) {
+    const desired = copyProfiles(rows);
+    this.writing++;
+    const commit = () => {
+      const target = storage ?? localStorage;
+      const latest = readProfiles(target);
+      const merged = mergeProfiles(this.base, desired, latest.rows);
+      storeProfiles(target, merged);
+      this.base = desired;
+    };
+    const job = this.queue
+      .then(() =>
+        globalThis.navigator?.locks
+          ? navigator.locks.request("codex-hub-profiles", commit)
+          : commit(),
+      )
+      .finally(() => {
+        this.writing--;
+      });
+    this.queue = job.catch(() => {});
+    return job;
+  }
+}

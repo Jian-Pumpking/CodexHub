@@ -44,6 +44,7 @@ import {
   title,
   updates,
   type Entry,
+  type Conversation,
   type Profile,
   profileInfo,
   quotaLevel,
@@ -57,7 +58,7 @@ import "./panes.css";
 import { Workspace, Logo, colors, letter } from "./Workspace";
 import { ProjectLinks, choosePair } from "./projects";
 
-import { loadProfiles, storeProfiles, ownerHash, preference } from "./profiles";
+import { loadProfiles, ProfileWriter, ownerHash, preference } from "./profiles";
 const ActivityCenter = lazy(() => import("./ActivityCenter"));
 const config = loadProfiles();
 const links = new ProjectLinks();
@@ -147,16 +148,74 @@ function DraftStatus({ account: v }: { account: Account }) {
   );
 }
 const profiles = config.rows;
-function save() {
-  try {
-    storeProfiles(
-      localStorage,
-      [...accounts.values()].map((a) => a.profile),
-    );
-  } catch {
-    config.warning =
-      "账号配置保存失败，请检查本机存储空间。重启后可能需要重新核对身份。";
+const writer = new ProfileWriter(profiles);
+function synchronizeProfiles() {
+  if (writer.pending) return;
+  const disk = loadProfiles();
+  if (disk.warning) {
+    config.warning = disk.warning;
     changed();
+    return;
+  }
+  const remote = new Map(disk.rows.map((p) => [p.key, p]));
+  for (const [key, v] of accounts) {
+    const p = remote.get(key);
+    if (!p) {
+      if (v.removedElsewhere) continue;
+      const keep =
+        v.busy || v.dirty || [...v.cache.values()].some((c) => c.pendingCheck);
+      v.retireProfile();
+      if (!keep) {
+        accounts.delete(key);
+        void v.close();
+      }
+      config.warning = "账号列表已在另一窗口更新。";
+      continue;
+    }
+    if (v.removedElsewhere) continue;
+    if (
+      v.profile.home !== p.home ||
+      (v.profile.ownerHash && v.profile.ownerHash !== p.ownerHash)
+    ) {
+      v.bindingConflict = true;
+      v.needsLogin = false;
+      v.error = "另一窗口的账号绑定已变化，请关闭并重新打开工作台后核对。";
+      if (v.ready || v.busy) void v.close(v.error);
+      config.warning = "账号绑定不一致，已暂停该标签。请重新核对账号。";
+      continue;
+    }
+    v.profile.ownerHash = p.ownerHash;
+    v.profile.name = p.name;
+    v.profile.group = p.group;
+    v.profile.note = p.note;
+    v.profile.tags = p.tags;
+    void v.syncDraftSettings(p.saveDrafts, p.encryptDrafts);
+  }
+  for (const p of disk.rows)
+    if (!accounts.has(p.key)) accounts.set(p.key, new Account(p, save));
+  writer.synced(disk.rows);
+  changed();
+}
+async function save() {
+  try {
+    await writer.write(
+      [...accounts.values()]
+        .filter((v) => !v.removedElsewhere)
+        .map((a) => a.profile),
+    );
+    synchronizeProfiles();
+    return true;
+  } catch (e) {
+    // A binding may have been written by another page while this one was
+    // waiting for the lock. Re-read it before continuing the login.
+    await writer.settled;
+    synchronizeProfiles();
+    config.warning =
+      e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+        ? e.message
+        : "账号配置保存失败，请检查本机存储空间。重启后可能需要重新核对身份。";
+    changed();
+    return false;
   }
 }
 for (const p of profiles) accounts.set(p.key, new Account(p, save));
@@ -287,6 +346,7 @@ function TraceDialog({ account }: { account: Account }) {
     setSaving(true);
     setMessage("");
     try {
+      await trace.settled();
       const saved = await invoke<boolean>("export_trace", {
         data: trace.export(),
       });
@@ -317,12 +377,13 @@ function TraceDialog({ account }: { account: Account }) {
       <div className="tools">
         <button
           disabled={saving || !trace.count}
-          onClick={() => {
+          onClick={async () => {
             if (
               !confirm("清空当前账号的续聊日志？聊天历史和已导出的文件会保留。")
             )
               return;
             trace.clear();
+            await trace.settled();
             setMessage(
               trace.volatile
                 ? "已清空内存中的日志。"
@@ -350,7 +411,7 @@ function App() {
   const [limits, setLimits] = useState(loadLimits);
   const [, update] = useState(0),
     [key, setKey] = useState(profiles[0].key);
-  const a = accounts.get(key)!,
+  const a = accounts.get(key) ?? [...accounts.values()][0],
     c = a.chat,
     all = [...accounts.values()];
   const [dark, theme] = useState(preference("hubTheme") === "dark"),
@@ -358,6 +419,7 @@ function App() {
     [panel, show] = useState(true);
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
+  const editStart = useRef<Profile | undefined>(undefined);
   const [login] = useState(() => new BrowserLogin());
   const [phase, setPhase] = useState<
     "idle" | "browser" | "cancel" | "import" | "disconnect"
@@ -370,6 +432,7 @@ function App() {
   const split = pair.length === 2 && pair.every((k) => accounts.has(k));
   const inputs = useRef(new Map<Account, HTMLTextAreaElement>());
   const panelBeforeSplit = useRef(true);
+  const lastPair = useRef<Account[]>([]);
   const [project, setProject] = useState<{
     dir: string;
     fresh: boolean;
@@ -385,16 +448,27 @@ function App() {
   }
   function toggleSplit() {
     if (split) {
+      lastPair.current = pair.map((k) => accounts.get(k)!);
       setPair([]);
       show(panelBeforeSplit.current);
-    } else {
-      const other =
-        all.find((v) => v !== a && v.ready) ?? all.find((v) => v !== a);
-      if (!other) return manage();
-      panelBeforeSplit.current = panel;
-      show(false);
-      setPair([a.key, other.key]);
+      return;
     }
+    const previous = lastPair.current;
+    const compatible =
+      previous.length === 2 &&
+      previous.includes(a) &&
+      previous.every(
+        (v) =>
+          accounts.get(v.key) === v &&
+          !v.removedElsewhere &&
+          (v === a || v.ready),
+      );
+    const rest = all.filter((v) => v !== a && !v.removedElsewhere);
+    const other = rest.find((v) => v.ready) ?? rest[0];
+    if (!other) return manage();
+    panelBeforeSplit.current = panel;
+    show(false);
+    setPair(compatible ? previous.map((v) => v.key) : [a.key, other.key]);
   }
   function hideDrawer() {
     if (split && window.innerWidth < 1140) show(false);
@@ -405,6 +479,20 @@ function App() {
       (v) => v.profile.ownerHash && v.profile.ownerHash === links.get(dir),
     );
 
+  useEffect(() => {
+    if (!accounts.has(key)) setKey(a.key);
+    if (pair.length && !split) {
+      setPair([]);
+      show(panelBeforeSplit.current);
+    }
+    if (
+      edit.key &&
+      !accounts.has(edit.key) &&
+      phase === "idle" &&
+      (modal === "账号设置" || modal === "登录账号")
+    )
+      dialog("");
+  }, [key, a, pair, split, edit.key, accounts.size, modal]);
   useEffect(watchIdle, []);
   useEffect(watchQuotaResets, []);
   useEffect(() => {
@@ -440,11 +528,22 @@ function App() {
     };
     updates.addEventListener("task-finished", finished);
     const onStorage = (e: StorageEvent) => {
+      if (e.key === "hubProfiles") synchronizeProfiles();
+      if (e.key === "hubUsageCleared21") {
+        for (const v of accounts.values()) {
+          const owner = v.profile.ownerHash;
+          if (v.ready && owner && e.newValue?.startsWith(owner + "."))
+            void v.journal.settled.then(() => v.journal.load(owner));
+        }
+      }
       if (links.matches(e.key)) {
         loadLinks();
         changed();
       }
-      for (const v of accounts.values()) v.syncDrafts(e.key);
+      for (const v of accounts.values()) {
+        v.syncDrafts(e.key);
+        if (v.trace.sync(e.key)) changed();
+      }
     };
     window.addEventListener("storage", onStorage);
     window.addEventListener("pagehide", flushDrafts);
@@ -471,6 +570,8 @@ function App() {
         ...[...accounts.values()].map((v) => v.journal.settled),
       ]);
       await Promise.all([...accounts.values()].map((v) => v.draftsSettled));
+      await Promise.all([...accounts.values()].map((v) => v.trace.settled()));
+      await writer.settled;
       await win.destroy();
     });
     updates.addEventListener("update", render);
@@ -511,8 +612,22 @@ function App() {
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   });
+  useEffect(() => {
+    if (
+      a.hideHistory &&
+      [
+        "会话详情",
+        "会话用量",
+        "本轮改动",
+        "续聊日志",
+        "项目账号",
+        "选择项目账号",
+      ].includes(modal)
+    )
+      dialog("");
+  }, [a.hideHistory, modal]);
   const groups = new Map<string, Entry[]>();
-  for (const t of a.list) {
+  for (const t of a.hideHistory ? [] : a.list) {
     if (
       !(title(t) + " " + t.cwd).toLowerCase().includes(a.search.toLowerCase())
     )
@@ -593,6 +708,7 @@ function App() {
     login.reset();
     setProblem("");
     setAdvanced(false);
+    editStart.current = v ? { ...v.profile } : undefined;
     form(v ? { ...v.profile } : { name: "", home: "", key: "" });
     dialog(signIn ? "登录账号" : v ? "账号设置" : "添加账号");
   }
@@ -601,17 +717,26 @@ function App() {
     intent.current++;
     dialog("");
   }
-  async function enter(v: Account) {
+  async function enter(v: Account, verify = false) {
+    if (v.removedElsewhere || v.bindingConflict) {
+      select(v.key);
+      dialog("");
+      return;
+    }
     const seq = ++intent.current;
     select(v.key);
     dialog("");
     if (v.ready || v.busy) return;
-    if (!v.needsLogin) await v.connect();
+    if (verify || !v.needsLogin) await v.connect();
     if (seq === intent.current && v.needsLogin && accounts.has(v.key))
       manage(v, true);
   }
   async function startLogin() {
     if (pending || !edit.name.trim() || editing?.busy) return;
+    if (editing?.bindingConflict || editing?.removedElsewhere) {
+      setProblem("该账号已在另一窗口变化，请关闭并重新打开工作台后核对。");
+      return;
+    }
     setProblem("");
     try {
       if (editing?.profile.ownerHash) {
@@ -635,7 +760,10 @@ function App() {
       setPhase("browser");
       const account = await login.run(edit.name, editing);
       if (!editing) Object.assign(account.profile, profileInfo(edit));
-      save();
+      account.persist = save;
+      if (!(await save())) throw Error(config.warning);
+      if (!accounts.has(account.key) || account.removedElsewhere)
+        throw Error("账号已从另一窗口移除，请核对。");
       select(account.key);
       dialog("");
       void account.connect();
@@ -657,8 +785,35 @@ function App() {
   async function apply() {
     if (pending || !edit.name.trim()) return;
     if (editing) {
-      Object.assign(editing.profile, profileInfo(edit));
-      save();
+      // Only apply fields actually changed since the form opened. A storage
+      // event may already have updated other fields in the live profile.
+      const start = editStart.current;
+      if (
+        !start ||
+        editing.removedElsewhere ||
+        editing.bindingConflict ||
+        start.key !== editing.key
+      ) {
+        setProblem("账号设置已变化，请重新打开工作台后核对。");
+        return;
+      }
+      const prior = profileInfo(start),
+        desired = profileInfo(edit),
+        live = profileInfo(editing.profile);
+      const patch: Partial<Profile> = {};
+      for (const field of ["name", "group", "note", "tags"] as const) {
+        if (prior[field] === desired[field]) continue;
+        if (live[field] !== prior[field] && live[field] !== desired[field]) {
+          setProblem("另一窗口也编辑了此项，请重新打开账号设置后核对。");
+          return;
+        }
+        patch[field] = desired[field];
+      }
+      Object.assign(editing.profile, patch);
+      if (!(await save())) {
+        setProblem(config.warning);
+        return;
+      }
       dialog("");
       return;
     }
@@ -669,8 +824,8 @@ function App() {
       const account = await importProfile(edit.name, edit.home);
       account.persist = save;
       Object.assign(account.profile, profileInfo(edit));
-      save();
-      void enter(account);
+      if (!(await save())) throw Error(config.warning);
+      if (accounts.has(account.key)) void enter(account);
     } catch (e) {
       setProblem(message(e));
     } finally {
@@ -679,7 +834,15 @@ function App() {
   }
   async function remove() {
     const v = accounts.get(edit.key)!;
-    if (v.busy || v.nativeAction || v.nativeOpening || accounts.size === 1)
+    if (
+      !v ||
+      v.bindingConflict ||
+      v.removedElsewhere ||
+      v.busy ||
+      v.nativeAction ||
+      v.nativeOpening ||
+      accounts.size === 1
+    )
       return;
     if (
       !confirm(
@@ -701,7 +864,7 @@ function App() {
     void v.close();
     v.trace.clear();
     accounts.delete(v.key);
-    save();
+    await Promise.all([save(), v.trace.settled()]);
     if (v === a) setKey([...accounts.keys()][0]);
     if (pair.includes(v.key)) {
       setPair([]);
@@ -709,8 +872,13 @@ function App() {
     }
     dialog("");
   }
-  async function jump(v: Account, thread: string) {
-    if (!accounts.has(v.key) || (v.busy && thread !== v.chat.id)) return;
+  async function jump(v: Account, thread: string, chat?: Conversation) {
+    if (
+      !accounts.has(v.key) ||
+      v.removedElsewhere ||
+      (v.busy && (thread !== v.chat.id || (chat && chat !== v.chat)))
+    )
+      return;
     hideDrawer();
     if (!v.ready) {
       const opening = enter(v);
@@ -722,7 +890,11 @@ function App() {
     intent.current++;
     select(v.key);
     dialog("");
-    if (!thread || (thread === v.chat.id && !v.failedOpen)) return;
+    if (!thread) {
+      if (chat && chat !== v.chat && !chat.id) v.restoreDraft(chat);
+      return;
+    }
+    if (thread === v.chat.id && !v.failedOpen) return;
     // History rows identify their original account and thread, even when two
     // users have identical titles or the target is on a later history page.
     const cached = v.cache.get(thread);
@@ -749,7 +921,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 20</span>
+        <span className="alpha">Alpha 21</span>
         <div className="grow" />
         <button
           className="splitSwitch"
@@ -791,6 +963,7 @@ function App() {
         </button>
         <button
           className="logButton"
+          disabled={a.hideHistory}
           title="查看并导出当前账号的续聊日志"
           onClick={() => {
             intent.current++;
@@ -894,7 +1067,11 @@ function App() {
                   key={v.key}
                   className={"profile" + (i % 2 ? " jade" : " indigo")}
                   aria-pressed={a === v}
-                  title={[v.profile.name, v.email, v.turn && v.chat.name]
+                  title={[
+                    v.profile.name,
+                    v.email,
+                    !v.hideHistory && v.turn && v.chat.name,
+                  ]
                     .filter(Boolean)
                     .join(" · ")}
                   onClick={() => void enter(v)}
@@ -1006,7 +1183,8 @@ function App() {
             <Search />
             <input
               placeholder="搜索会话或项目"
-              value={a.search}
+              disabled={a.hideHistory}
+              value={a.hideHistory ? "" : a.search}
               onChange={(e) => {
                 a.search = e.target.value;
                 changed();
@@ -1391,7 +1569,12 @@ function App() {
                         </span>
                         <button
                           title="编辑"
-                          disabled={v.nativeOpening || v.nativeAction}
+                          disabled={
+                            v.removedElsewhere ||
+                            v.bindingConflict ||
+                            v.nativeOpening ||
+                            v.nativeAction
+                          }
                           onClick={() => manage(v)}
                         >
                           <Pencil />
@@ -1414,60 +1597,75 @@ function App() {
                         </button>
                       </div>
                       {v.ready && <QuotaDetails account={v} />}
-                      {v.ready && (
-                        <div className="draftSettings">
-                          <label className="localDraftOption">
-                            <input
-                              type="checkbox"
-                              checked={!!v.profile.saveDrafts}
-                              onChange={(e) => {
-                                const enabled = e.target.checked;
-                                if (
-                                  !confirm(
-                                    enabled
-                                      ? v.profile.encryptDrafts
-                                        ? "使用当前 Windows 用户加密保存此账号的本机草稿与待核对提问。切换 Windows 用户或设备后可能无法恢复。确定开启？"
-                                        : "将此账号的草稿和待核对提问以明文保存在本机，重启后恢复。请勿保存敏感信息。"
-                                      : "关闭并删除此账号保存的本机草稿？当前窗口中的内容将保留。",
-                                  )
-                                )
-                                  return;
-                                try {
-                                  if (enabled) v.enableDrafts();
-                                  else v.clearDrafts();
-                                  save();
-                                  flushDrafts();
-                                  changed();
-                                } catch {
-                                  alert("本机草稿设置失败，请检查存储。");
-                                }
-                              }}
-                            />
-                            在本机自动保存草稿
-                          </label>
-                          <select
-                            aria-label={v.profile.name + "草稿保存方式"}
-                            disabled={!!v.profile.saveDrafts}
-                            title={
-                              v.profile.saveDrafts
-                                ? "如需更改保存方式，需先关闭并清除旧副本。"
-                                : "仅在启用自动保存后生效"
-                            }
-                            value={
-                              v.profile.encryptDrafts ? "windows" : "plain"
-                            }
-                            onChange={(e) => {
-                              v.profile.encryptDrafts =
-                                e.target.value === "windows";
-                              save();
-                              changed();
+                      {v.ready && v.recoverableDrafts && (
+                        <div className="storageAlert">
+                          检测到此账号的本机加密草稿。
+                          <button
+                            onClick={async () => {
+                              await v.syncDraftSettings(true, true);
+                              await save();
                             }}
                           >
-                            <option value="plain">本机明文</option>
-                            <option value="windows">Windows 加密</option>
-                          </select>
+                            恢复加密草稿
+                          </button>
                         </div>
                       )}
+                      {v.ready &&
+                        !v.removedElsewhere &&
+                        !v.recoverableDrafts && (
+                          <div className="draftSettings">
+                            <label className="localDraftOption">
+                              <input
+                                type="checkbox"
+                                checked={!!v.profile.saveDrafts}
+                                onChange={(e) => {
+                                  const enabled = e.target.checked;
+                                  if (
+                                    !confirm(
+                                      enabled
+                                        ? v.profile.encryptDrafts
+                                          ? "使用当前 Windows 用户加密保存此账号的本机草稿与待核对提问。切换 Windows 用户或设备后可能无法恢复。确定开启？"
+                                          : "将此账号的草稿和待核对提问以明文保存在本机，重启后恢复。请勿保存敏感信息。"
+                                        : "关闭并删除此账号保存的本机草稿？当前窗口中的内容将保留。",
+                                    )
+                                  )
+                                    return;
+                                  try {
+                                    if (enabled) v.enableDrafts();
+                                    else v.clearDrafts();
+                                    save();
+                                    flushDrafts();
+                                    changed();
+                                  } catch {
+                                    alert("本机草稿设置失败，请检查存储。");
+                                  }
+                                }}
+                              />
+                              在本机自动保存草稿
+                            </label>
+                            <select
+                              aria-label={v.profile.name + "草稿保存方式"}
+                              disabled={!!v.profile.saveDrafts}
+                              title={
+                                v.profile.saveDrafts
+                                  ? "如需更改保存方式，需先关闭并清除旧副本。"
+                                  : "仅在启用自动保存后生效"
+                              }
+                              value={
+                                v.profile.encryptDrafts ? "windows" : "plain"
+                              }
+                              onChange={(e) => {
+                                v.profile.encryptDrafts =
+                                  e.target.value === "windows";
+                                save();
+                                changed();
+                              }}
+                            >
+                              <option value="plain">本机明文</option>
+                              <option value="windows">Windows 加密</option>
+                            </select>
+                          </div>
+                        )}
                       {v.ready && <DraftStatus account={v} />}
                     </>
                   )}

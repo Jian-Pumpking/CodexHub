@@ -386,3 +386,60 @@ main.paired .shade {
     display: none;
   }
 }
+
+.workspace.identityGuard {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+  overflow: auto;
+}
+.identityGuard > svg {
+  color: var(--warm);
+  width: 32px;
+  height: 32px;
+}
+.identityGuard h2,
+.identityGuard p {
+  overflow-wrap: anywhere;
+  margin: 0;
+  max-width: 32em;
+}
+.identityGuard p {
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.paneBar .paneStop {
+  background: var(--solid);
+  color: white;
+  flex: none;
+}
+.paneBar .paneStop:hover {
+  background: color-mix(in srgb, var(--solid) 85%, black);
+}
+.workspace footer .approval {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.workspace .approval strong {
+  overflow-wrap: anywhere;
+  max-height: 8vh;
+  overflow: auto;
+}
+@media (max-height: 740px) {
+  .workspace footer:has(.approval) .taskDetails {
+    max-height: 9vh;
+  }
+  .workspace footer:has(.approval) textarea {
+    min-height: 36px;
+    max-height: 9vh;
+  }
+  .workspace .approval pre {
+    max-height: 11vh;
+  }
+  .paired .workspace footer:has(.approval) .metrics {
+    display: none;
+  }
+}

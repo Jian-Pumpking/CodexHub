@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.20";
+export const hubVersion = "3.0.0-alpha.21";
 type Fields = {
   method?: string;
   request?: number;
@@ -91,34 +91,50 @@ const events = [
   "source",
 ];
 const maxEvents = 500;
+function readRows(raw: string | null): Row[] {
+  const rows: Row[] = [];
+  let saved;
+  try {
+    saved = JSON.parse(raw || "[]");
+  } catch {
+    return rows;
+  }
+  if (Array.isArray(saved))
+    for (const row of saved.slice(-maxEvents)) {
+      if (
+        row &&
+        events.includes(row.event) &&
+        num(row.time) &&
+        Math.abs(row.time) <= 8640000000000000 &&
+        id(row.trace)
+      )
+        rows.push({
+          ...project(row),
+          time: row.time,
+          trace: row.trace,
+          event: row.event,
+        });
+    }
+  return rows;
+}
 export class SessionTrace {
   private rows: Row[] = [];
+  private retired = false;
+  private pending: Row[] = [];
+  private clearing = false;
+  private latest?: string | null;
+  private work?: Promise<void>;
   private storageKey: string;
   volatile = false;
   current: string = crypto.randomUUID();
   constructor(key: string) {
     this.storageKey = "hubTrace12:" + key;
-    try {
-      const saved = JSON.parse(localStorage.getItem(this.storageKey) || "[]");
-      if (Array.isArray(saved))
-        for (const row of saved.slice(-maxEvents)) {
-          if (
-            row &&
-            events.includes(row.event) &&
-            num(row.time) &&
-            Math.abs(row.time) <= 8640000000000000 &&
-            id(row.trace)
-          )
-            this.rows.push({
-              ...project(row),
-              time: row.time,
-              trace: row.trace,
-              event: row.event,
-            });
-        }
-    } catch {
-      this.volatile = true;
-    }
+    this.sync(this.storageKey);
+  }
+  retire() {
+    this.retired = true;
+    this.rows = [];
+    this.pending = [];
   }
   begin() {
     this.current = crypto.randomUUID();
@@ -126,31 +142,89 @@ export class SessionTrace {
   get count() {
     return this.rows.length;
   }
-  private save() {
+  async settled() {
+    while (this.work) await this.work;
+  }
+  sync(key: string | null) {
+    if (
+      this.retired ||
+      (key && key !== this.storageKey) ||
+      this.pending.length ||
+      this.clearing
+    )
+      return false;
     try {
-      if (this.rows.length)
-        localStorage.setItem(this.storageKey, JSON.stringify(this.rows));
+      this.latest = localStorage.getItem(this.storageKey);
+      this.rows = readRows(this.latest);
+      this.volatile = false;
+      return true;
+    } catch {
+      this.volatile = true;
+      return false;
+    }
+  }
+  // Append only the newly observed events. A full stale in-memory log must
+  // never overwrite another writer's entries or resurrect a cleared log.
+  private commit() {
+    if (this.retired) return;
+    try {
+      const raw = localStorage.getItem(this.storageKey);
+      const next = this.clearing
+        ? this.pending
+        : raw === this.latest
+          ? this.rows
+          : [...readRows(raw), ...this.pending].slice(-maxEvents);
+      const encoded = next.length ? JSON.stringify(next) : null;
+      if (encoded) localStorage.setItem(this.storageKey, encoded);
       else localStorage.removeItem(this.storageKey);
+      this.rows = next;
+      this.latest = encoded;
+      this.pending = [];
+      this.clearing = false;
       this.volatile = false;
     } catch {
       this.volatile = true;
     }
   }
+  private save() {
+    if (this.retired || this.work) return;
+    if (typeof document === "undefined" || !globalThis.navigator?.locks) {
+      this.commit();
+      return;
+    }
+    this.work = navigator.locks
+      .request(this.storageKey, () => this.commit())
+      .catch(() => {
+        this.volatile = true;
+      })
+      .finally(() => {
+        this.work = undefined;
+        if (!this.volatile && (this.pending.length || this.clearing))
+          this.save();
+      });
+  }
   record(event: string, fields: Fields = {}, trace = this.current) {
     if (
+      this.retired ||
       !events.includes(event) ||
       (fields.method && !methods.has(fields.method))
     )
       return;
-    this.rows.push({ time: Date.now(), trace, event, ...project(fields) });
+    const row = { time: Date.now(), trace, event, ...project(fields) };
+    this.rows.push(row);
+    this.pending.push(row);
+    if (this.pending.length > maxEvents) this.pending.shift();
     if (this.rows.length > maxEvents) this.rows.shift();
     this.save();
   }
   clear() {
     this.rows = [];
+    this.pending = [];
+    this.clearing = true;
     this.save();
   }
   export() {
+    if (!this.volatile) this.sync(this.storageKey);
     return JSON.stringify(
       {
         version: hubVersion,

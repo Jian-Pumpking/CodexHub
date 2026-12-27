@@ -38,6 +38,8 @@ export type TaskRecord = {
   model: string;
   counts?: Counts;
   cumulative?: Counts;
+  previousTurn?: string;
+  baseline?: Counts;
   partial?: boolean;
 };
 const validCount = (n: unknown): n is number =>
@@ -54,7 +56,7 @@ const tokenFields = [
   "cachedInputTokens",
   "outputTokens",
 ] as const;
-function cleanCounts(value?: Counts) {
+export function cleanCounts(value?: Counts) {
   if (!validCount(value?.totalTokens)) return;
   const result: Counts = {};
   for (const key of tokenFields)
@@ -111,6 +113,8 @@ export function taskRecord(
     outcome: task.outcome,
     failure: task.outcome === "failed" ? (failure ?? "other") : undefined,
     model: modelId(task.model),
+    previousTurn: task.previousTurn,
+    baseline: cleanCounts(task.baseline),
     cumulative: cleanCounts(task.usage?.total),
     ...turnUsage(task.baseline, task.usage?.total, task.usage?.last),
   };
@@ -147,6 +151,13 @@ export function readRecord(value: unknown): TaskRecord | undefined {
           ? r.failure
           : "other"
         : undefined,
+    previousTurn:
+      typeof r.previousTurn === "string" &&
+      r.previousTurn !== r.turn &&
+      /^[a-zA-Z0-9_-]{1,256}$/.test(r.previousTurn)
+        ? r.previousTurn
+        : undefined,
+    baseline: cleanCounts(r.baseline),
     cumulative: cleanCounts(r.cumulative),
     counts: cleanCounts(r.counts),
     partial: r.partial === true,
@@ -257,4 +268,53 @@ export function daily(rows: TaskRecord[]) {
     result.set(day, item);
   }
   return result;
+}
+
+// Account-wide activity is a separate, manual snapshot. Never copy its values
+// into per-turn data or store unknown fields returned by a newer server.
+export function parseAccountUsage(value: unknown) {
+  const result = value as
+    | {
+        summary?: Record<string, unknown>;
+        dailyUsageBuckets?: unknown;
+        threadUsage?: unknown;
+      }
+    | undefined;
+  const s = result?.summary;
+  if (
+    !s ||
+    typeof s !== "object" ||
+    Array.isArray(s) ||
+    result?.threadUsage != null
+  )
+    return;
+  const count = (n: unknown) =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  let latest: { date: string; tokens: number } | undefined;
+  if (Array.isArray(result?.dailyUsageBuckets)) {
+    for (const b of result.dailyUsageBuckets) {
+      const date = b?.startDate,
+        tokens = count(b?.tokens);
+      if (
+        typeof date !== "string" ||
+        !/^\d{4}-\d\d-\d\d$/.test(date) ||
+        tokens === undefined ||
+        (latest && latest.date >= date)
+      )
+        continue;
+      const stamp = Date.parse(date);
+      if (
+        Number.isFinite(stamp) &&
+        new Date(stamp).toISOString().slice(0, 10) === date
+      )
+        latest = { date, tokens };
+    }
+  }
+  return {
+    lifetimeTokens: count(s.lifetimeTokens),
+    peakDailyTokens: count(s.peakDailyTokens),
+    currentStreakDays: count(s.currentStreakDays),
+    longestRunningTurnSec: count(s.longestRunningTurnSec),
+    latest,
+  };
 }

@@ -7,7 +7,7 @@ export type Counts = {
   reasoningOutputTokens?: number;
   totalTokens?: number;
 };
-type Snapshot = {
+export type Snapshot = {
   last: Counts;
   total: Counts;
   modelContextWindow?: number;
@@ -51,6 +51,7 @@ export class TurnMonitor {
   recent: string[] = [];
   usage?: Snapshot;
   baseline?: Counts;
+  previousTurn?: string;
   model = "";
   private sampledMs = 0;
   constructor(
@@ -91,7 +92,6 @@ export class TurnMonitor {
     // Do not regress the baseline for the next turn when a stale snapshot
     // arrives after a final, higher cumulative total.
     if (
-      this.outcome &&
       this.usage?.total.totalTokens !== undefined &&
       (total.totalTokens ?? -1) < this.usage.total.totalTokens
     )
@@ -117,15 +117,16 @@ export class TurnMonitor {
   // Never count a resumed thread's previous output as part of the new turn.
   get speed() {
     const total = this.usage?.total.outputTokens,
+      before = this.baseline?.outputTokens ?? this.outputBefore,
       ms = this.duration ?? this.sampledMs;
     if (
-      this.outputBefore === undefined ||
+      before === undefined ||
       total === undefined ||
       ms <= 0 ||
-      total <= this.outputBefore
+      total <= before
     )
       return;
-    return ((total - this.outputBefore) * 1000) / ms;
+    return ((total - before) * 1000) / ms;
   }
 }
 

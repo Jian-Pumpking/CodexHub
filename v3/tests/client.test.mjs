@@ -317,7 +317,7 @@ function approval(a, id) {
   const req = {
     id,
     method: "item/commandExecution/requestApproval",
-    params: { threadId: "thread", turnId: "turn" },
+    params: { threadId: "thread", turnId: "turn", command: "echo mock" },
   };
   a.receive(req);
   return req;
@@ -748,9 +748,11 @@ test("quota depletion during thread setup prevents turn/start", async () => {
   await a.send();
   assert.deepEqual(calls, ["thread/start"]);
   assert.equal(a.chat.draft, "pending");
+  assert.equal(a.chat.id, "t");
   a.fresh("D:/one");
-  assert.equal(a.chat.draft, "pending");
   assert.equal(a.chat.id, "");
+  assert.equal(a.unlistedDrafts[0].draft, "pending");
+  assert.equal(a.unlistedDrafts[0].id, "t");
   assert.equal(a.busy, false);
 });
 
@@ -2414,23 +2416,36 @@ async function expireSubmission(a, thread, before) {
 test("a late start event or reply reattaches a timed-out submission without resending", async () => {
   for (const event of [true, false]) {
     const a = account();
-    const calls = await expireSubmission(a, {
+    const history = {
       id: "thread",
+      cwd: "D:/src",
       status: { type: "active" },
       turns: [],
-    });
+    };
+    const calls = await expireSubmission(a, history, []);
     assert.ok(a.sendBlocked && a.busy && !a.chat.pendingCheck.idle);
     await a.reviewSubmission();
     await a.send();
     const turn = { id: "late", status: "inProgress" };
-    if (event) notify(a, "turn/started", { turn });
-    else a.receive({ id: calls[0].id, result: { turn } });
+    if (event) {
+      history.turns = [
+        {
+          ...turn,
+          items: [
+            { type: "userMessage", content: [{ type: "text", text: "once" }] },
+          ],
+        },
+      ];
+      notify(a, "turn/started", { turn });
+      assert.equal(a.turn, "");
+      await new Promise((resolve) => setImmediate(resolve));
+    } else a.receive({ id: calls[0].id, result: { turn } });
     assert.equal(a.turn, "late");
     assert.ok(!a.chat.pendingCheck);
     await a.send();
     assert.deepEqual(
       calls.map((p) => p.method),
-      ["turn/start", "thread/read"],
+      ["turn/start", "thread/read", ...(event ? ["thread/read"] : [])],
     );
     notify(a, "turn/completed", { turn: { id: "late", status: "completed" } });
     assert.ok(!a.busy);
@@ -2512,14 +2527,16 @@ test("disconnect after acceptance requires the original turn, then removes only 
 
 test("review must not unlock when final read is active, stale, missing or failed", async () => {
   for (const result of [
-    { id: "thread", turns: [], status: { type: "active" } },
-    { id: "wrong", turns: [], status: { type: "idle" } },
-    { id: "thread", turns: [] },
+    { id: "thread", cwd: "D:/src", turns: [], status: { type: "active" } },
+    { id: "wrong", cwd: "D:/src", turns: [], status: { type: "idle" } },
+    { id: "thread", cwd: "D:/src", turns: [] },
+    { id: "thread", turns: [], status: { type: "idle" } },
     null,
   ]) {
     const a = account();
     await expireSubmission(a, {
       id: "thread",
+      cwd: "D:/src",
       turns: [],
       status: { type: "idle" },
     });
@@ -3502,4 +3519,724 @@ test("a late smaller snapshot does not lower the next round's token baseline", (
   task.finish("completed", 100);
   task.snapshot(sampleUsage(6200, 600));
   assert.equal(task.usage.total.totalTokens, 7000);
+});
+
+// Alpha 21. Exercise the order the desktop may actually receive IPC packets.
+async function withMemoryStorage(run) {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage",
+  );
+  const data = fakeStorage();
+  Object.defineProperty(globalThis, "localStorage", {
+    value: data,
+    configurable: true,
+  });
+  try {
+    await run(data);
+  } finally {
+    if (descriptor)
+      Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete globalThis.localStorage;
+  }
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const approvalFor = (turnId, id) => ({
+  id,
+  method: "item/commandExecution/requestApproval",
+  params: {
+    threadId: "thread",
+    turnId,
+    itemId: "op" + id,
+    startedAtMs: Date.now(),
+    command: "echo mock",
+  },
+});
+
+test("only the acknowledged turn may display, approve or finish an early request", async () => {
+  const a = account();
+  prepare(a);
+  const sent = replyOn(a, (p) =>
+    p.method === "thread/list" ? { data: [] } : undefined,
+  );
+  const task = a.send();
+  await tick();
+  const first = sent[0];
+  notify(a, "turn/started", { turn: { id: "late-previous" } });
+  a.receive(approvalFor("late-previous", 201));
+  a.receive(approvalFor("current", 202));
+  a.receive(approvalFor("current", 203));
+  notify(a, "serverRequest/resolved", { requestId: 203 });
+  notify(a, "item/agentMessage/delta", {
+    turnId: "late-previous",
+    itemId: "m",
+    delta: "old",
+  });
+  notify(a, "item/agentMessage/delta", {
+    turnId: "current",
+    itemId: "m",
+    delta: "new",
+  });
+  notify(a, "turn/completed", {
+    turn: { id: "late-previous", status: "completed" },
+  });
+  const early = a.approval.length;
+  a.receive({
+    id: first.id,
+    result: { turn: { id: "current", status: "inProgress" } },
+  });
+  await task;
+  assert.equal(early, 0);
+  assert.equal(a.turn, "current");
+  assert.deepEqual(
+    a.approval.map((q) => q.id),
+    [202],
+  );
+  assert.deepEqual(
+    a.chat.messages.filter((m) => m.role === "assistant").map((m) => m.text),
+    ["new"],
+  );
+  await a.decide(true);
+  assert.deepEqual(
+    sent.filter((p) => p.result?.decision === "accept").map((p) => p.id),
+    [202],
+  );
+  notify(a, "turn/completed", { turn: { id: "current", status: "completed" } });
+  assert.ok(!a.busy && !a.turn);
+  assert.equal(a.journal.count, 1);
+});
+test("an early approval stays hidden until the real turn id, and is rechecked on click", async () => {
+  const a = account();
+  prepare(a);
+  const sent = replyOn(a, () => undefined);
+  const task = a.send();
+  await tick();
+  a.receive(approvalFor("wrong", 1));
+  a.receive(approvalFor("ok", 2));
+  const before = a.approval.length;
+  a.receive({ id: sent[0].id, result: { turn: { id: "ok" } } });
+  await task;
+  assert.equal(before, 0);
+  assert.deepEqual(
+    a.approval.map((p) => p.id),
+    [2],
+  );
+  a.epoch = "other";
+  await a.decide(true);
+  assert.equal(sent.filter((p) => p.result?.decision === "accept").length, 0);
+});
+test("a late denial of the original request blocks another send even after reviewing", async () => {
+  for (const delay of [false, true]) {
+    const a = account();
+    const calls = await expireSubmission(a, {
+      id: "thread",
+      cwd: "D:/src",
+      status: { type: "idle" },
+      turns: [],
+    });
+    if (delay) await a.reviewSubmission();
+    a.receive({ id: calls[0].id, error: { message: "usage limit exceeded" } });
+    if (!delay) await a.reviewSubmission();
+    assert.ok(a.quotaBlocked && a.sendBlocked);
+  }
+});
+test("a verified email stays reserved while another account is decrypting drafts", async () => {
+  await withMemoryStorage(async (s) => {
+    const { ownerHash } = await import("../src/profiles.ts");
+    const a = account("alpha"),
+      b = account("beta");
+    a.ready = b.ready = false;
+    const email = "shared@example.test",
+      owner = await ownerHash(a.profile, email);
+    Object.assign(a.profile, {
+      ownerHash: owner,
+      encryptDrafts: true,
+      saveDrafts: true,
+    });
+    s.setItem("hubDraftOff18:" + owner, "windows");
+    s.setItem(
+      "hubDraft18:" + owner + ":sample",
+      JSON.stringify({ at: 1, sealed: "hub20.test" }),
+    );
+    const hold = Promise.withResolvers(),
+      started = Promise.withResolvers();
+    native = (cmd) => {
+      if (cmd === "restore_draft") {
+        started.resolve();
+        return hold.promise;
+      }
+      return true;
+    };
+    write = (p, key) => {
+      if (p.method === "initialized") return;
+      const result = {
+        initialize: {},
+        "account/read": { account: { type: "chatgpt", email } },
+        "thread/list": { data: [] },
+        "model/list": { data: [] },
+        "account/rateLimits/read": {
+          rateLimits: { primary: { usedPercent: 20 } },
+        },
+      }[p.method];
+      accounts.get(key).receive({ id: p.id, result });
+    };
+    const opening = a.connect();
+    await started.promise;
+    await b.connect();
+    hold.resolve(JSON.stringify(saved("mock")));
+    await opening;
+    assert.deepEqual([a.ready, b.ready], [true, false]);
+    assert.equal(b.profile.ownerHash, undefined);
+    await a.close();
+    await b.connect();
+    assert.ok(b.ready);
+  });
+});
+test("reopening a recovered pending chat cannot replace its trusted project before review", async () => {
+  await withMemoryStorage(async (s) => {
+    const a = account();
+    a.profile.ownerHash = "a".repeat(64);
+    a.enableDrafts();
+    prepare(a, "original");
+    replyOn(a, () => ({ turn: { id: "t1", status: "inProgress" } }));
+    await a.send();
+    await a.close();
+    const b = new Account({ ...a.profile });
+    b.ready = true;
+    b.epoch = "restored";
+    b.restoreLocalDrafts();
+    const held = b.cache.get("thread");
+    const thread = {
+      id: "thread",
+      cwd: "D:/else",
+      status: { type: "idle" },
+      turns: [{ id: "t1", status: "completed", items: [] }],
+    };
+    const req = replyOn(b, (p) =>
+      p.method === "thread/read" ? { thread } : { data: [] },
+    );
+    await b.open({ id: "thread", cwd: "D:/else" });
+    await b.checkSubmission();
+    await b.reviewSubmission();
+    assert.equal(held.dir, "D:/src");
+    assert.equal(held.draft, "original");
+    assert.ok(held.pendingCheck && b.sendBlocked);
+    assert.ok(new DraftStore(s, a.profile.ownerHash).load()[0].submitted);
+    thread.cwd = "d:\\SRC\\";
+    await b.open({ id: "thread", cwd: "D:/src" });
+    await b.checkSubmission();
+    await b.reviewSubmission();
+    assert.ok(!b.sendBlocked && !held.pendingCheck);
+    assert.equal(held.draft, "");
+    assert.ok(req.every((p) => p.method !== "turn/start"));
+  });
+});
+test("failed plain-draft checkpoint prevents dispatch and remains retryable", async () => {
+  await withMemoryStorage(async (s) => {
+    const a = account();
+    a.profile.ownerHash = "a".repeat(64);
+    a.enableDrafts();
+    prepare(a, "keep");
+    const set = s.setItem;
+    s.setItem = (k, v) => {
+      if (k.startsWith("hubDraft18:")) throw Error("full");
+      set(k, v);
+    };
+    const calls = replyOn(a, () => ({ turn: { id: "accepted" } }));
+    await a.send();
+    assert.equal(calls.length, 0);
+    assert.equal(a.chat.draft, "keep");
+    assert.ok(a.draftError);
+    s.setItem = set;
+    await a.send();
+    assert.equal(a.turn, "accepted");
+    assert.equal(calls.length, 1);
+  });
+});
+test("a different duration cannot clear an exhausted window that changed slot", async () => {
+  const a = account();
+  a.usage.update(
+    {
+      primary: {
+        usedPercent: 100,
+        windowDurationMins: 10080,
+        resetsAt: 2100000000,
+      },
+    },
+    true,
+    true,
+  );
+  const snapshot = {
+    primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: 1900000000 },
+  };
+  replyOn(a, () => ({ ordinaryUsageAllowed: true, rateLimits: snapshot }));
+  await a.refreshQuota();
+  assert.ok(a.quotaBlocked);
+  assert.equal(a.usage.resetAt, 2100000000);
+  snapshot.secondary = { usedPercent: 20, windowDurationMins: 10080 };
+  await a.refreshQuota();
+  assert.ok(!a.quotaBlocked);
+  assert.equal(a.quota, 80);
+});
+test("a verified new thread survives exhaustion and retry without a second start", async () => {
+  const a = account();
+  a.fresh("D:/src");
+  a.chat.draft = "keep";
+  let n = 0;
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/start") {
+      if (++n === 1)
+        notify(a, "account/rateLimits/updated", {
+          rateLimits: { primary: { usedPercent: 100 } },
+        });
+      return setupThread("id" + n);
+    }
+    if (p.method === "account/rateLimits/read")
+      return {
+        rateLimits: { primary: { usedPercent: 25 } },
+        ordinaryUsageAllowed: true,
+      };
+    return { turn: { id: "ack" } };
+  });
+  await a.send();
+  assert.ok(a.quotaBlocked && !a.turn);
+  await a.refreshQuota();
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/start", "account/rateLimits/read", "turn/start"],
+  );
+  assert.equal(calls.at(-1).params.threadId, "id1");
+});
+
+test("cross-window field merges preserve another tab's binding, encryption and removals", async () => {
+  const { defaults, ProfileWriter, loadProfiles, storeProfiles } =
+    await import("../src/profiles.ts");
+  const s = fakeStorage(),
+    source = defaults();
+  storeProfiles(s, source);
+  const first = new ProfileWriter(source),
+    second = new ProfileWriter(source);
+  const current = defaults();
+  Object.assign(current[0], {
+    ownerHash: "a".repeat(64),
+    encryptDrafts: true,
+    saveDrafts: true,
+  });
+  const stale = defaults();
+  stale[1].name = "B2";
+  await Promise.all([first.write(current, s), second.write(stale, s)]);
+  let disk = loadProfiles(s).rows;
+  assert.deepEqual(disk, [current[0], stale[1]]);
+  await first.write([current[0]], s);
+  stale[0].name = "new-name";
+  await second.write(stale, s);
+  disk = loadProfiles(s).rows;
+  assert.deepEqual(disk, [{ ...current[0], name: "new-name" }]);
+  const other = new ProfileWriter(disk);
+  await assert.rejects(() =>
+    other.write([{ ...disk[0], ownerHash: "b".repeat(64) }], s),
+  );
+  assert.equal(loadProfiles(s).rows[0].ownerHash, current[0].ownerHash);
+});
+test("two writers append session logs without bringing back cleared events", async () => {
+  await withMemoryStorage(async () => {
+    const { SessionTrace } = await import("../src/trace.ts");
+    const a = new SessionTrace("a"),
+      b = new SessionTrace("a");
+    a.record("before", { threadId: "one" });
+    b.record("before", { threadId: "two" });
+    await Promise.all([a.settled(), b.settled()]);
+    assert.deepEqual(
+      JSON.parse(a.export()).events.map((r) => r.threadId),
+      ["one", "two"],
+    );
+    a.clear();
+    await a.settled();
+    b.record("after", { threadId: "new" });
+    await b.settled();
+    assert.deepEqual(
+      JSON.parse(a.export()).events.map((r) => r.threadId),
+      ["new"],
+    );
+  });
+});
+test("a later sample corrects both sides of the boundary without changing the total or timestamps", async () => {
+  for (const late of ["running", "completed", "first-missing"]) {
+    const a = account();
+    a.fresh("D:/src");
+    let n = 0;
+    replyOn(a, (p) =>
+      p.method === "thread/start"
+        ? setupThread("thread")
+        : p.method === "turn/start"
+          ? { turn: { id: "t" + ++n } }
+          : { data: [] },
+    );
+    const done = (id) =>
+      notify(a, "turn/completed", {
+        turn: { id, status: "completed", durationMs: 1000 },
+      });
+    a.chat.draft = "one";
+    await a.send();
+    if (late !== "first-missing") tokens(a, "t1", sampleUsage(600, 120));
+    done("t1");
+    const prior = a.journal.get("thread", "t1");
+    a.chat.draft = "two";
+    await a.send();
+    if (late === "running") tokens(a, "t1", sampleUsage(900, 150));
+    tokens(a, "t2", sampleUsage(1400, 230));
+    tokens(a, "t2", sampleUsage(1100, 180));
+    done("t2");
+    if (late !== "running") tokens(a, "t1", sampleUsage(900, 150));
+    tokens(a, "t1", sampleUsage(800, 140));
+    tokens(a, "t1", sampleUsage(1700, 240));
+    assert.equal(a.journal.get("thread", "t1").end, prior.end);
+    assert.deepEqual(
+      a.journal.entries.map((r) => r.counts.totalTokens),
+      [900, 500],
+    );
+    assert.equal(summary(a.journal.entries).tokens, 1400);
+    assert.equal(a.chat.task.speed, 80);
+    assert.deepEqual(
+      a.journal.entries.map((r) => r.partial),
+      [false, false],
+    );
+    await a.journal.clear();
+    tokens(a, "t1", sampleUsage(950));
+    tokens(a, "t2", sampleUsage(1700));
+    assert.equal(a.journal.count, 0);
+  }
+});
+test("new native turns load before a reviewed manual send on the same thread", async () => {
+  const a = account(),
+    entry = { id: "thread", cwd: "D:/src", name: "name", updatedAt: 0 };
+  const old = { id: "old", status: "completed", items: [] };
+  const latest = {
+    id: "newer",
+    status: "completed",
+    items: [{ id: "i", type: "agentMessage", text: "native reply" }],
+  };
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/read")
+      return { thread: { ...entry, turns: [old] } };
+    if (p.method === "thread/resume")
+      return setupThread("thread", {
+        thread: { ...entry, turns: [old, latest] },
+      });
+    return { turn: { id: "fresh" } };
+  });
+  await a.open(entry);
+  a.chat.draft = "next";
+  await a.send();
+  assert.equal(a.chat.messages.at(-1).text, "native reply");
+  assert.equal(a.chat.draft, "next");
+  assert.equal(a.turn, "");
+  assert.equal(calls.filter((c) => c.method === "turn/start").length, 0);
+  await a.send();
+  assert.equal(calls.at(-1).method, "turn/start");
+  assert.equal(calls.at(-1).params.threadId, "thread");
+});
+test("network, terminal and file requests expose their targets and reject incomplete messages", async () => {
+  const { approvalInfo } = await import("../src/approval.ts");
+  const req = approvalFor("t1", 4);
+  req.params.command = null;
+  assert.equal(approvalInfo(req).allowed, false);
+  req.params.networkApprovalContext = {
+    host: "demo.invalid",
+    protocol: "https",
+  };
+  const info = approvalInfo(req);
+  assert.equal(info.allowed, true);
+  assert.match(info.details, /https.*demo.invalid/);
+  delete req.params.networkApprovalContext;
+  req.params.command = "stdin text";
+  req.params.kind = "writeStdin";
+  assert.match(approvalInfo(req).label, /终端/);
+  assert.equal(
+    approvalInfo({
+      method: "item/fileChange/requestApproval",
+      params: { grantRoot: "D:/src" },
+    }).accept,
+    "允许目录授权",
+  );
+});
+
+test("account usage is an opt-in summary, never a per-turn estimate or local journal entry", async () => {
+  const a = account();
+  const calls = replyOn(a, () => ({
+    summary: {
+      lifetimeTokens: 0,
+      peakDailyTokens: 321,
+      currentStreakDays: null,
+      longestRunningTurnSec: 10,
+    },
+    dailyUsageBuckets: [
+      { startDate: "2026-12-25", tokens: 120 },
+      { startDate: "2026-12-24", tokens: 280 },
+      { startDate: "2026-12-28", tokens: -1 },
+      { startDate: "2027-02-29", tokens: 10 },
+    ],
+  }));
+  assert.deepEqual(await a.readAccountUsage(), {
+    lifetimeTokens: 0,
+    peakDailyTokens: 321,
+    currentStreakDays: undefined,
+    longestRunningTurnSec: 10,
+    latest: { date: "2026-12-25", tokens: 120 },
+  });
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.params]),
+    [["account/usage/read", {}]],
+  );
+  assert.equal(a.journal.count, 0);
+  const { parseAccountUsage } = await import("../src/statistics.ts");
+  for (const value of [
+    {},
+    { summary: null },
+    { summary: [] },
+    { summary: {}, threadUsage: { threadId: "other" } },
+  ])
+    assert.equal(parseAccountUsage(value), undefined);
+  const invalid = parseAccountUsage({
+    summary: {
+      lifetimeTokens: -1,
+      currentStreakDays: 0.5,
+      peakDailyTokens: "2",
+      longestRunningTurnSec: Infinity,
+    },
+  });
+  assert.ok(Object.values(invalid).every((v) => v === undefined));
+});
+test("usage read handles older servers and discards old results after disconnect", async () => {
+  const a = account();
+  write = (p) =>
+    a.receive({
+      id: p.id,
+      error: { code: -32601, message: "mock private message" },
+    });
+  await assert.rejects(() => a.readAccountUsage(), /不支持账号用量/);
+  const calls = replyOn(a, () => undefined);
+  const request = a.readAccountUsage();
+  await a.close();
+  a.receive({ id: calls[0].id, result: { summary: { lifetimeTokens: 9981 } } });
+  assert.equal(await request, undefined);
+  assert.equal(await a.readAccountUsage(), undefined);
+  assert.equal(calls.length, 1);
+});
+test("disconnect while protecting a draft keeps it unsent without a review lock", async () => {
+  await withMemoryStorage(async (storage) => {
+    const a = account();
+    a.profile.ownerHash = "b".repeat(64);
+    a.profile.encryptDrafts = true;
+    const sealed = new Map();
+    let resume;
+    const gate = new Promise((resolve) => {
+      resume = resolve;
+    });
+    native = async (cmd, args) => {
+      if (cmd === "protect_draft") {
+        await gate;
+        const key = "hub20." + crypto.randomUUID();
+        sealed.set(key, args.data);
+        return key;
+      }
+      if (cmd === "restore_draft") return sealed.get(args.sealed);
+    };
+    a.enableDrafts();
+    prepare(a, "before dispatch");
+    const calls = replyOn(a, () => ({ turn: { id: "unexpected" } }));
+    const sending = a.send();
+    await tick();
+    await a.close();
+    resume();
+    await sending;
+    await a.draftsSettled;
+    assert.equal(calls.length, 0);
+    assert.equal(a.chat.pendingCheck, undefined);
+    assert.equal(a.chat.draft, "before dispatch");
+    assert.ok(!a.chat.messages.some((m) => m.text === "before dispatch"));
+    const restored = new Account({ ...a.profile });
+    await restored.unlockDrafts();
+    restored.restoreLocalDrafts();
+    const current = restored.cache.get("thread");
+    assert.equal(current.draft, "before dispatch");
+    assert.equal(current.pendingCheck, undefined);
+    assert.doesNotMatch(
+      JSON.stringify([...storage.map.values()]),
+      /before dispatch/,
+    );
+  });
+});
+
+test("late counts preserve local day, week and month boundaries and the model on each turn", () => {
+  const j = new Journal(() => {});
+  // Monday, June 1 starts a day, week and month in every local time zone.
+  const midnight = new Date(2026, 5, 1).getTime();
+  const first = new TurnMonitor("t1", midnight - 2000);
+  first.model = "model-a";
+  first.baseline = zeroUsage;
+  first.snapshot(sampleUsage(600, 120));
+  first.finish("completed", 1000);
+  j.finish("thread", first, undefined, midnight - 1000);
+  const second = new TurnMonitor("t2", midnight + 1000);
+  second.model = "model-b";
+  second.previousTurn = first.id;
+  second.baseline = first.usage.total;
+  second.snapshot(sampleUsage(1400, 230));
+  second.finish("completed", 1000);
+  j.finish("thread", second, undefined, midnight + 2000);
+  j.amendSnapshot("thread", "t1", sampleUsage(900, 150));
+  const values = daily(j.entries),
+    times = periods(midnight + 3000);
+  assert.equal(values.get("2026-05-31").tokens, 900);
+  assert.equal(values.get("2026-06-01").tokens, 500);
+  for (const key of ["today", "week", "month"])
+    assert.equal(
+      summary(j.entries.filter((r) => r.end >= times[key])).tokens,
+      500,
+    );
+  assert.deepEqual(
+    [...summary(j.entries).models],
+    [
+      ["model-a", 900],
+      ["model-b", 500],
+    ],
+  );
+  assert.equal(summary(j.entries).tokens, 1400);
+});
+
+test("after a native handoff a sparse resume reads history before sending the stored prompt", async () => {
+  const a = account();
+  const entry = { id: "thread", cwd: "D:/src", name: "prior", updatedAt: 0 };
+  const old = { id: "prev", status: "completed", items: [] };
+  const remote = {
+    id: "native",
+    status: "completed",
+    items: [{ id: "i", type: "agentMessage", text: "remote text" }],
+  };
+  a.applyHistory(entry, { ...entry, turns: [old] });
+  a.nativeThread = "thread";
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/resume")
+      return setupThread("thread", {
+        thread: { id: "thread", cwd: entry.cwd },
+      });
+    if (p.method === "thread/read")
+      return { thread: { ...entry, turns: [old, remote] } };
+    return { turn: { id: "new" } };
+  });
+  a.chat.draft = "my draft";
+  await a.send();
+  assert.deepEqual(
+    calls.map((p) => p.method),
+    ["thread/resume", "thread/read"],
+  );
+  assert.equal(a.chat.messages.at(-1).text, "remote text");
+  assert.equal(a.chat.draft, "my draft");
+  assert.equal(a.nativeThread, null);
+  assert.ok(!a.chat.writable);
+  await a.send();
+  assert.equal(calls.at(-1).params.threadId, "thread");
+  assert.equal(a.turn, "new");
+});
+
+test("a binding changed by another window cannot be bypassed by reconnecting the stale profile", async () => {
+  const a = account();
+  a.ready = false;
+  const calls = replyOn(a, (p) =>
+    p.method === "account/read"
+      ? { account: { email: "a@example.test", type: "chatgpt" } }
+      : { data: [] },
+  );
+  a.bindingConflict = true;
+  assert.equal(await a.connect(), false);
+  assert.equal(calls.length, 0);
+  assert.ok(a.hideHistory);
+});
+
+test("unknown interactive requests prompt a manual check and never grant permission", async () => {
+  const a = account();
+  prepare(a);
+  const calls = replyOn(a, (p) =>
+    p.method === "turn/start" ? { turn: { id: "t1" } } : undefined,
+  );
+  await a.send();
+  for (const method of [
+    "item/permissions/requestApproval",
+    "item/tool/requestUserInput",
+  ]) {
+    a.receive({ method, id: 47, params: { turnId: "t1", threadId: "thread" } });
+    assert.equal(calls.at(-1).error?.code, -32601);
+    assert.equal(a.approval.length, 0);
+    assert.match(a.error, /未授权/);
+  }
+});
+
+test("file approvals use current item paths and cannot accept a stale file list", async () => {
+  const a = account();
+  prepare(a);
+  const calls = replyOn(a, (p) =>
+    p.method === "turn/start" ? { turn: { id: "t1" } } : undefined,
+  );
+  await a.send();
+  const request = {
+    method: "item/fileChange/requestApproval",
+    id: 61,
+    params: {
+      threadId: "thread",
+      turnId: "t1",
+      itemId: "x",
+      reason: "need write access",
+    },
+  };
+  a.receive(request);
+  await a.decide(true);
+  assert.equal(a.approvalAction(request).allowed, false);
+  const changes = [
+    { kind: { type: "delete" }, path: "D:/src/first", diff: "private diff" },
+  ];
+  notify(a, "item/fileChange/patchUpdated", {
+    turnId: "other",
+    itemId: "x",
+    changes,
+  });
+  notify(a, "item/fileChange/patchUpdated", {
+    turnId: "t1",
+    itemId: "y",
+    changes,
+  });
+  assert.equal(a.approvalAction(request).allowed, false);
+  notify(a, "item/started", {
+    turnId: "t1",
+    item: { id: "x", type: "fileChange", changes },
+  });
+  const old = a.approvalAction(request);
+  assert.ok(old.allowed);
+  assert.match(old.details, /删除.*first/);
+  assert.doesNotMatch(old.details, /private diff/);
+  notify(a, "item/fileChange/patchUpdated", {
+    turnId: "t1",
+    itemId: "x",
+    changes: [
+      {
+        kind: { type: "update", move_path: "D:/src/second" },
+        path: "D:/src/first",
+      },
+    ],
+  });
+  await a.decide(true, request, old.details);
+  assert.equal(
+    calls.some((p) => p.result?.decision),
+    false,
+  );
+  const updated = a.approvalAction(request);
+  assert.match(updated.details, /first.*→.*second/);
+  await a.decide(true, request, updated.details);
+  assert.equal(calls.at(-1).result.decision, "accept");
+  notify(a, "item/completed", {
+    turnId: "t1",
+    item: { id: "x", type: "fileChange", changes: [] },
+  });
+  assert.equal(a.approvalAction(request).allowed, false);
 });

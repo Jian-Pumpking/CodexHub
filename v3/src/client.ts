@@ -1,3 +1,4 @@
+import { approvalInfo, fileTargets } from "./approval.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -11,7 +12,7 @@ import {
 import { Usage, explain, quotaMessage } from "./usage.ts";
 import { activity, TurnMonitor, outcomes, type Counts } from "./monitor.ts";
 import { Journal } from "./journal.ts";
-import { failureType, zeroUsage } from "./statistics.ts";
+import { failureType, zeroUsage, parseAccountUsage } from "./statistics.ts";
 import { SessionTrace, hubVersion } from "./trace.ts";
 import { ownerHash } from "./profiles.ts";
 import { normalize, sameProject, overlaps } from "./projects.ts";
@@ -226,6 +227,7 @@ export class Conversation {
     );
   }
   pendingCheck?: {
+    dir: string;
     boundary?: HistoryBoundary;
     returned?: boolean;
     submittedAt?: number;
@@ -273,10 +275,13 @@ export const listening = listen<{ key: string; epoch: string; msg: Packet }>(
 });
 
 function verifyIdentity(email: string, target?: Account, hash?: string) {
+  if (target?.bindingConflict || target?.removedElsewhere)
+    throw Error("账号设置已在另一窗口变化，请重新打开工作台后核对。");
   if (!email?.trim()) throw Error("未能确认登录邮箱，请重新登录。");
   if (
     (target?.profile.ownerHash && target.profile.ownerHash !== hash) ||
-    (target?.email && target.email.toLowerCase() !== email.toLowerCase())
+    (target?.email &&
+      target.email.trim().toLowerCase() !== email.trim().toLowerCase())
   )
     throw Error(
       "登录邮箱与原账号不一致。请重新选择原邮箱，或通过「＋」添加其他账号。",
@@ -284,8 +289,8 @@ function verifyIdentity(email: string, target?: Account, hash?: string) {
   for (const other of accounts.values()) {
     if (
       other !== target &&
-      other.ready &&
-      other.email.toLowerCase() === email.toLowerCase()
+      (other.ready || other.verifyingIdentity) &&
+      other.email.trim().toLowerCase() === email.trim().toLowerCase()
     )
       throw Error(
         "该账号已在其他标签连接。请在浏览器中切换到另一个 ChatGPT 账号后重试。",
@@ -302,6 +307,69 @@ export class Account {
   ready = false;
   needsLogin = false;
   identityConflict = false;
+  bindingConflict = false;
+  verifyingIdentity = false;
+  removedElsewhere = false;
+  private applyingDraftSettings = false;
+  get recoverableDrafts() {
+    if (
+      !this.ready ||
+      !this.profile.ownerHash ||
+      this.profile.saveDrafts ||
+      this.removedElsewhere
+    )
+      return false;
+    try {
+      return (
+        localStorage.getItem("hubDraftOff18:" + this.profile.ownerHash) ===
+        "windows"
+      );
+    } catch {
+      return false;
+    }
+  }
+  async syncDraftSettings(enabled?: boolean, encrypted?: boolean) {
+    if (
+      this.profile.saveDrafts === enabled &&
+      this.profile.encryptDrafts === encrypted
+    )
+      return;
+    this.profile.saveDrafts = enabled;
+    this.profile.encryptDrafts = encrypted;
+    this.drafts = undefined;
+    this.lastCheckpoint = "";
+    this.restoredDrafts = false;
+    this.draftError = "";
+    if (!enabled || !this.ready || !this.profile.ownerHash) return;
+    this.applyingDraftSettings = true;
+    try {
+      await this.draftWork;
+      if (!this.ready || !this.profile.saveDrafts || this.removedElsewhere)
+        return;
+      await this.unlockDrafts();
+      if (this.ready && this.profile.saveDrafts && !this.removedElsewhere)
+        this.restoreLocalDrafts();
+    } catch {
+      this.draftError = "无法恢复另一窗口的草稿设置，请核对后重连。";
+    } finally {
+      this.applyingDraftSettings = false;
+      changed();
+    }
+  }
+  retireProfile() {
+    this.removedElsewhere = true;
+    void this.syncDraftSettings(false, this.profile.encryptDrafts);
+    this.trace.retire();
+    this.journal.retire();
+    this.error =
+      "此账号已从另一窗口移除。请先保留当前内容，任务结束后关闭窗口。";
+  }
+  private identityChanged = false;
+  get hideHistory() {
+    return (
+      this.bindingConflict || this.identityChanged || this.identityConflict
+    );
+  }
   busy = false;
   doing = "";
   turn = "";
@@ -446,7 +514,7 @@ export class Account {
       !(await this.connect(true))
     )
       return;
-    if (!this.ready || this.chat !== c) return;
+    if (!this.ready || this.chat !== c || this.removedElsewhere) return;
     const epoch = this.epoch;
     this.nativeOpening = true;
     changed();
@@ -491,14 +559,69 @@ export class Account {
   private submittedAt = 0;
   private dispatchPending = false;
   private baseline?: Counts;
+  private priorTurn?: string;
+  private alignUsage(thread: string, task: TurnMonitor) {
+    if (!task.previousTurn) return;
+    const baseline = this.journal.get(thread, task.previousTurn)?.cumulative;
+    const total = task.usage?.total.totalTokens;
+    if (
+      baseline?.totalTokens !== undefined &&
+      total !== undefined &&
+      baseline.totalTokens <= total &&
+      baseline.totalTokens >= (task.baseline?.totalTokens ?? 0)
+    )
+      task.baseline = baseline;
+  }
   get taskSending() {
     return !!(this.busy && (this.submitted || this.doing === "准备会话"));
   }
   get taskStarted() {
     return this.submitted ? this.submittedAt : undefined;
   }
-  private earlyPlan?: Packet;
-  private earlyUsage?: Packet;
+  private earlyPackets: Packet[] = [];
+  private lateRequests = new Set<number>();
+  private approvalEpochs = new WeakMap<Packet, string>();
+  private discardEarly(acceptedTurn?: string) {
+    const packets = this.earlyPackets;
+    this.earlyPackets = [];
+    for (const packet of packets) {
+      const turn = packet.params?.turnId || packet.params?.turn?.id;
+      if (acceptedTurn && this.turn === acceptedTurn && turn === acceptedTurn)
+        this.receive(packet, true);
+      else if (packet.id != null && this.ready) this.rejectRequest(packet.id);
+    }
+  }
+  private rejectRequest(id: string | number) {
+    void this.write({
+      id,
+      error: { code: -32601, message: "Unsupported or stale request" },
+    }).catch(() => {});
+  }
+  private holdEarly(m: Packet) {
+    if (m.id != null && this.earlyPackets.some((q) => q.id === m.id)) return;
+    const prev = this.earlyPackets.at(-1);
+    if (
+      m.method === "item/agentMessage/delta" &&
+      prev?.method === m.method &&
+      prev?.params?.turnId === m.params.turnId &&
+      prev?.params?.itemId === m.params.itemId &&
+      typeof prev?.params?.delta === "string" &&
+      typeof m.params.delta === "string" &&
+      prev.params.delta.length < 65536
+    ) {
+      this.earlyPackets[this.earlyPackets.length - 1] = {
+        ...m,
+        params: { ...m.params, delta: prev.params.delta + m.params.delta },
+      };
+      return;
+    }
+    if (this.earlyPackets.length >= 256) {
+      if (m.id != null) this.rejectRequest(m.id);
+      this.error = "收到大量未确认的任务事件，请在任务结束后刷新历史核对。";
+      return;
+    }
+    this.earlyPackets.push(m);
+  }
   private turnError?: Packet;
   private checkedReset?: number;
   get canCompose() {
@@ -517,6 +640,8 @@ export class Account {
   }
   get sendBlocked() {
     return (
+      this.removedElsewhere ||
+      this.applyingDraftSettings ||
       !!this.failedOpen ||
       !!this.chat.pendingCheck ||
       this.quotaBlocked ||
@@ -611,7 +736,7 @@ export class Account {
   readonly trace: SessionTrace;
   constructor(
     public profile: Profile,
-    public persist?: () => void,
+    public persist?: () => void | Promise<boolean>,
   ) {
     this.trace = new SessionTrace(profile.key);
   }
@@ -709,7 +834,8 @@ export class Account {
     this.restoredDrafts = false;
   }
   enableDrafts() {
-    if (!this.ready || !this.profile.ownerHash) return;
+    if (!this.ready || !this.profile.ownerHash || this.removedElsewhere) return;
+    if (this.recoverableDrafts) throw Error("请先恢复已有的加密草稿。");
     this.drafts = undefined;
     this.lastCheckpoint = "";
     this.draftStore().enable();
@@ -747,7 +873,9 @@ export class Account {
     if (
       !this.profile.saveDrafts ||
       !this.profile.ownerHash ||
-      this.draftLoading
+      this.draftLoading ||
+      this.applyingDraftSettings ||
+      this.removedElsewhere
     )
       return true;
     try {
@@ -769,7 +897,7 @@ export class Account {
         if (!c.draft && !pending) continue;
         rows.push({
           id: c.id,
-          dir: c.dir,
+          dir: c.pendingCheck?.dir ?? c.dir,
           draft: c.draft,
           submitted: pending?.text,
           turnId: pending?.turnId,
@@ -822,6 +950,7 @@ export class Account {
         if (c.id && row.submitted) {
           c.pendingCheck = {
             request: -1,
+            dir: row.dir,
             text: row.submitted,
             turnId: row.turnId,
             boundary: row.boundary,
@@ -864,6 +993,7 @@ export class Account {
             reject(new ReplyTimeout(id, method));
           },
           method === "account/rateLimits/read" ||
+            method === "account/usage/read" ||
             method === "model/list" ||
             method === "windowsSandbox/readiness"
             ? 12000
@@ -913,6 +1043,15 @@ export class Account {
           note: "连接已变化，请重新核对任务。",
         };
     }
+    // While the encrypted checkpoint is pending, turn/start has not left
+    // this client. Keep the prompt editable without an uncertain submission.
+    if (this.dispatchPending && this.submitted) {
+      const pending = this.submitted;
+      this.chat.messages = this.chat.messages.filter((m) => m !== pending);
+      this.chat.draft = pending.text;
+      this.chat.sendError = "保存草稿期间连接中断，提问尚未发送。";
+      this.submitted = undefined;
+    }
     if (this.submitted || this.turn)
       this.trace.record("disconnected", {
         afterId: this.chat.id,
@@ -922,6 +1061,7 @@ export class Account {
       if ((this.turn || !this.turnError) && !this.chat.pendingCheck) {
         this.chat.pendingCheck = {
           turnId: this.turn || undefined,
+          dir: this.chat.dir,
           boundary: this.chat.boundary,
           submittedAt: this.submittedAt,
           returned: !this.chat.draft,
@@ -940,6 +1080,11 @@ export class Account {
       this.markFailed(failure, this.turn);
     }
     this.epoch = "";
+    this.verifyingIdentity = false;
+    if (this.identityConflict || reason.includes("登录状态已变化"))
+      this.identityChanged = true;
+    this.lateRequests.clear();
+    this.earlyPackets = [];
     this.dispatchPending = false;
     this.lineage.clear();
     this.loaded.clear();
@@ -964,7 +1109,6 @@ export class Account {
     this.lastQuotaSuccess = 0;
     this.nativeIssue = "";
     this.submitted = this.turnError = undefined;
-    this.earlyPlan = this.earlyUsage = undefined;
     for (const m of this.chat.messages) m.streaming = false;
     for (const c of new Set([this.chat, ...this.cache.values()])) {
       c.attached = false;
@@ -980,6 +1124,8 @@ export class Account {
   async connect(restart = false) {
     if (
       this.busy ||
+      this.removedElsewhere ||
+      this.bindingConflict ||
       this.ready !== restart ||
       this.turn ||
       this.approval.length
@@ -1046,10 +1192,18 @@ export class Account {
         this.needsLogin = true;
         throw error;
       }
-      this.email = account.email;
+      // Reserve the email synchronously across the draft decryption await.
+      this.email = account.email.trim();
+      this.verifyingIdentity = true;
       if (!this.profile.ownerHash) {
         this.profile.ownerHash = hash;
-        this.persist?.();
+        const bound = await this.persist?.();
+        if (this.epoch !== epoch) return false;
+        if (this.removedElsewhere) throw Error("该账号已在另一窗口移除。");
+        if (bound === false) {
+          this.profile.ownerHash = undefined;
+          throw Error("账号绑定未保存，请检查本机设置后重新连接。");
+        }
       }
       this.plan = account.planType;
       if (this.profile.encryptDrafts && this.profile.saveDrafts) {
@@ -1060,6 +1214,9 @@ export class Account {
         }
         if (this.epoch !== epoch) return false;
       }
+      verifyIdentity(this.email, this, hash);
+      this.verifyingIdentity = false;
+      this.identityChanged = false;
       this.ready = true;
       void this.journal.load(hash);
       this.restoreLocalDrafts();
@@ -1113,6 +1270,31 @@ export class Account {
       await this.refreshQuota();
   }
   recovered = false;
+  async readAccountUsage() {
+    const epoch = this.epoch;
+    const current = () =>
+      epoch &&
+      epoch === this.epoch &&
+      this.ready &&
+      !this.removedElsewhere &&
+      !this.hideHistory;
+    if (!current()) return;
+    let result;
+    try {
+      result = await this.rpc("account/usage/read");
+    } catch (err) {
+      if (!current()) return;
+      if ((err as Packet)?.code === -32601)
+        throw Error(
+          "当前 Codex 服务不支持账号用量，请更新 CLI 后重试。本机统计不受影响。",
+        );
+      throw Error("账号用量暂时不可用，请稍后重试或检查 CLI 版本。");
+    }
+    if (!current()) return;
+    const usage = parseAccountUsage(result);
+    if (!usage) throw Error("当前 Codex 服务没有返回可用的账号统计。");
+    return usage;
+  }
   async refreshQuota() {
     if (!this.ready || this.restarting || this.quotaChecking) return;
     this.lastQuotaRead = Date.now();
@@ -1192,6 +1374,7 @@ export class Account {
       );
   }
   async refresh(more = false) {
+    if (this.removedElsewhere) return;
     const epoch = this.epoch,
       trace = this.trace.current,
       chat = this.chat;
@@ -1283,7 +1466,7 @@ export class Account {
     changed();
   }
   async open(e: Entry) {
-    if (this.busy || !this.ready) return;
+    if (this.busy || !this.ready || this.removedElsewhere) return;
     if (this.nativeOpening) {
       this.failedOpen = { ...e };
       this.error = "打开会话失败。原生窗口正在启动，请稍后重新打开。";
@@ -1323,6 +1506,13 @@ export class Account {
   }
   private applyHistory(e: Entry, thread: Packet) {
     const c = this.cache.get(e.id) || new Conversation(thread.cwd);
+    if (
+      c.pendingCheck &&
+      (!thread.cwd || !sameProject(thread.cwd, c.pendingCheck.dir))
+    )
+      throw Error(
+        "原会话目录与提交时不一致，已保留原草稿并暂停发送。请核对项目后重新打开。",
+      );
     c.id = e.id;
     this.rememberSource(e.id, thread.forkedFromId || e.forkedFromId);
     c.forkedFromId = this.lineage.get(e.id) || undefined;
@@ -1337,7 +1527,7 @@ export class Account {
       c.model = "";
       c.effort = "";
     }
-    c.dir = thread.cwd || e.cwd;
+    c.dir = c.pendingCheck?.dir ?? (thread.cwd || e.cwd || c.dir);
     c.attached = false;
     c.writable = false;
     c.messages = [];
@@ -1421,7 +1611,9 @@ export class Account {
       if (
         thread?.id !== c.id ||
         !Array.isArray(thread.turns) ||
-        (thread.cwd && !sameProject(thread.cwd, c.dir))
+        !sameProject(c.dir, state.dir) ||
+        !thread.cwd ||
+        !sameProject(thread.cwd, state.dir)
       )
         throw Error();
       const last = thread.turns.at(-1);
@@ -1433,6 +1625,19 @@ export class Account {
             state.text,
             state.submittedAt,
           );
+      if (
+        known?.status === "inProgress" &&
+        known.id &&
+        state.request >= 0 &&
+        this.submitted &&
+        !this.turn &&
+        !this.chat.seenTurn(known.id) &&
+        this.busy &&
+        known === last
+      ) {
+        this.beginTurn(known.id);
+        return;
+      }
       if (
         thread.status?.type === "active" ||
         thread.turns.some((t: Packet) => t.status === "inProgress") ||
@@ -1492,11 +1697,8 @@ export class Account {
             c.draft = "";
           else if (!completed && !c.draft) c.draft = state.text;
           c.pendingCheck = undefined;
-          this.submitted =
-            this.earlyPlan =
-            this.earlyUsage =
-            this.turnError =
-              undefined;
+          this.discardEarly();
+          this.submitted = this.turnError = undefined;
           this.busy = false;
           this.error = "";
           this.saveDrafts();
@@ -1697,12 +1899,79 @@ export class Account {
             r.thread.turns?.at(-1)?.status === "inProgress")
         )
           throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
-        // A quota update may arrive while creating a thread. Leave the editor
-        // in the original draft slot until it is safe to start a turn.
-        if (this.sendBlocked && method !== "thread/fork")
+        // A verified new thread is already allocated. Preserve its ID even
+        // if sending the first turn must wait for a quota refresh.
+        if (this.sendBlocked && method === "thread/resume")
           throw Error(
             this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
           );
+        // The native window may have advanced this thread since it was read.
+        // Show the new context before dispatching a prompt written against old history.
+        if (method === "thread/resume") {
+          const remoteTail = r.thread.turns?.at(-1)?.id;
+          const handoff = this.nativeThread === id;
+          const moved =
+            remoteTail && c.boundary && c.boundary.last !== remoteTail;
+          if (moved || (handoff && (!remoteTail || !c.boundary))) {
+            const full = (t: Packet) =>
+              Array.isArray(t?.turns) &&
+              t.turns.every(
+                (turn: Packet) =>
+                  Array.isArray(turn.items) &&
+                  (!turn.itemsView || turn.itemsView === "full"),
+              );
+            let actual = r.thread;
+            if (
+              !remoteTail ||
+              r.turnsBackwardsCursor ||
+              r.itemsBackwardsCursor ||
+              !full(actual)
+            ) {
+              const read = await this.rpc("thread/read", {
+                threadId: id,
+                includeTurns: true,
+              });
+              if (this.epoch !== epoch) return;
+              actual = read.thread;
+            }
+            const latest = actual?.turns?.at(-1);
+            if (
+              actual?.id !== id ||
+              !actual.cwd ||
+              !sameProject(actual.cwd, c.dir) ||
+              !full(actual) ||
+              (!latest?.id &&
+                (actual.turns.length || c.boundary?.count || moved)) ||
+              (moved && latest?.id === c.boundary?.last)
+            )
+              throw Error(
+                "原会话的最新内容尚未确认，请先刷新历史。提问尚未发送。",
+              );
+            if (
+              actual.status?.type === "active" ||
+              latest?.status === "inProgress"
+            )
+              throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
+            if (
+              !c.boundary ||
+              c.boundary.last !== (latest?.id ?? "") ||
+              c.boundary.count !== actual.turns.length
+            ) {
+              const entry = this.list.find((t) => t.id === id) ?? {
+                id,
+                name: c.name,
+                cwd: c.dir,
+                updatedAt: 0,
+              };
+              this.applyHistory(entry, actual);
+              this.nativeThread = null;
+              throw Error(
+                "原会话已有新消息，已同步并保留草稿。请核对后再次发送。",
+              );
+            }
+          }
+          if (handoff) this.nativeThread = null;
+        }
         if (!c.id) {
           this.cache.delete("new:" + normalize(c.dir));
           c.name = text.trim().slice(0, 52);
@@ -1729,8 +1998,10 @@ export class Account {
         if (freshThread || copy || r.thread.turns?.length)
           c.rememberTurns(r.thread.turns ?? []);
         c.boundary =
-          historyBoundary(r.thread.turns) ??
-          (freshThread ? { count: 0, last: "" } : undefined);
+          method === "thread/resume" && !r.thread.turns?.length
+            ? c.boundary
+            : (historyBoundary(r.thread.turns) ??
+              (freshThread ? { count: 0, last: "" } : undefined));
         c.id = id;
         c.savedModel = r.model ?? c.savedModel;
         c.savedEffort = r.reasoningEffort ?? c.savedEffort;
@@ -1755,6 +2026,7 @@ export class Account {
       // Forks and sparse resumes can include arbitrary prior consumption.
       const priorId =
         c.boundary?.last || (method === "已连接" ? c.task?.id : undefined);
+      this.priorTurn = !copy && !freshThread ? priorId : undefined;
       this.baseline = freshThread
         ? zeroUsage
         : !copy && priorId
@@ -1765,9 +2037,14 @@ export class Account {
       pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
-      this.saveDrafts();
+      const persistBeforeSend = !!this.profile.saveDrafts;
+      const checkpoint = this.saveDrafts();
       changed();
-      if (this.profile.saveDrafts && this.profile.encryptDrafts) {
+      if (persistBeforeSend && !checkpoint)
+        throw Error(
+          "本机草稿未保存，未发送提问。请重试保存或手动关闭自动保存后再次发送。",
+        );
+      if (persistBeforeSend && this.profile.encryptDrafts) {
         await this.draftWork;
         if (
           this.epoch !== epoch ||
@@ -1775,11 +2052,24 @@ export class Account {
           this.chat !== c
         )
           return;
-        if (this.draftError)
-          throw Error("加密草稿未保存，未发送提问。请重试保存。");
+        if (
+          this.draftError ||
+          !this.profile.saveDrafts ||
+          this.drafts?.disabled
+        )
+          throw Error(
+            "加密草稿未保存或设置已变化，未发送提问。请核对保存设置后重试。",
+          );
         if (this.sendBlocked || !checkWriters())
           throw Error("账号或项目状态已变化，已取消发送。");
       }
+      if (
+        persistBeforeSend &&
+        (!this.restoredDrafts ||
+          !this.profile.saveDrafts ||
+          this.drafts?.disabled)
+      )
+        throw Error("本机草稿设置已变化，未发送。请先核对保存设置。");
       this.dispatchPending = false;
       const r = await this.rpc("turn/start", {
         threadId: c.id,
@@ -1792,6 +2082,7 @@ export class Account {
         throw Error("未收到运行标识");
       if (this.turn && this.turn !== r.turn.id) return;
       this.beginTurn(r.turn.id);
+      if (this.turn !== r.turn.id || this.submitted !== pending) return;
       if (c.model) c.savedModel = c.model;
       if (c.effort) c.savedEffort = c.effort;
       if (["failed", "completed", "interrupted"].includes(r.turn.status)) {
@@ -1812,7 +2103,13 @@ export class Account {
         (e instanceof ReplyTimeout ||
           (e instanceof Error && e.message === "未收到运行标识"))
       ) {
+        if (e instanceof ReplyTimeout) {
+          this.lateRequests.add(e.request);
+          if (this.lateRequests.size > 64)
+            this.lateRequests.delete(this.lateRequests.values().next().value!);
+        }
         c.pendingCheck = {
+          dir: c.dir,
           boundary: c.boundary,
           submittedAt: this.submittedAt,
           request: e instanceof ReplyTimeout ? e.request : -1,
@@ -1843,10 +2140,10 @@ export class Account {
         c.sendError = failure.message;
         if (!this.turn) {
           this.submitted = undefined;
-          this.earlyPlan = this.earlyUsage = undefined;
+          this.discardEarly();
           this.busy = false;
           this.doing = "";
-          if (!pending) c.attached = false;
+          if (!pending && method !== "thread/start") c.attached = false;
         }
       }
     } finally {
@@ -1867,14 +2164,12 @@ export class Account {
       this.baseline?.outputTokens,
     );
     task.baseline = this.baseline;
+    task.previousTurn = this.priorTurn;
     task.model = this.chat.model || this.chat.savedModel;
     task.record(this.doing);
-    if (this.earlyPlan?.turnId === id) task.setPlan(this.earlyPlan.plan);
-    if (this.earlyUsage?.turnId === id)
-      task.snapshot(this.earlyUsage.tokenUsage);
-    this.earlyPlan = this.earlyUsage = undefined;
     this.chat.task = task;
     this.saveDrafts();
+    this.discardEarly(id);
   }
   private markFailed(message: string, turnId?: string) {
     const c = this.chat,
@@ -1947,7 +2242,18 @@ export class Account {
       changed();
     }
   }
+  private fileOperations = new Map<string, string>();
+  approvalAction(req: Packet) {
+    return approvalInfo(req, this.fileOperations.get(req.params?.itemId));
+  }
+  private rememberChanges(itemId: unknown, changes: unknown) {
+    if (typeof itemId !== "string" || !itemId) return;
+    const paths = fileTargets(changes);
+    if (paths) this.fileOperations.set(itemId, paths);
+    else this.fileOperations.delete(itemId);
+  }
   private clearApprovals() {
+    this.fileOperations.clear();
     this.approval = [];
     this.deciding = undefined;
     this.approvalError = "";
@@ -1959,9 +2265,28 @@ export class Account {
     }
     this.approval = this.approval.filter((item) => item !== req);
   }
-  async decide(allow: boolean, req = this.approval[0]) {
+  async decide(
+    allow: boolean,
+    req = this.approval[0],
+    reviewedDetails?: string,
+  ) {
     if (!req || req !== this.approval[0] || this.deciding || !this.ready)
       return;
+    if (
+      this.approvalEpochs.get(req) !== this.epoch ||
+      !this.turn ||
+      !this.busy ||
+      req.params?.threadId !== this.chat.id ||
+      req.params?.turnId !== this.turn ||
+      (allow &&
+        (!this.approvalAction(req).allowed ||
+          (reviewedDetails !== undefined &&
+            reviewedDetails !== this.approvalAction(req).details)))
+    ) {
+      this.approvalError = "未能确认操作内容或任务归属，未发送审批决定。";
+      changed();
+      return;
+    }
     this.deciding = req;
     this.approvalError = "";
     changed();
@@ -1984,11 +2309,22 @@ export class Account {
       changed();
     }
   }
-  receive(m: Packet) {
+  receive(m: Packet, replay = false) {
     const p = m.params || {},
       c = this.chat;
     if (!m.method) {
       const call = this.calls.get(m.id);
+      if (
+        !call &&
+        this.lateRequests.delete(m.id) &&
+        m.error &&
+        explain(m.error).quota
+      ) {
+        // A delayed explicit denial invalidates older concurrent positive reads.
+        this.usage.exhaust();
+        this.recovered = false;
+        changed();
+      }
       if (
         !call &&
         c.pendingCheck &&
@@ -2000,7 +2336,8 @@ export class Account {
         const late = m.result.turn;
         if (c.seenTurn(late.id)) return;
         this.beginTurn(late.id);
-        if (Object.hasOwn(outcomes, late.status)) this.finish(late);
+        if (this.turn === late.id && Object.hasOwn(outcomes, late.status))
+          this.finish(late);
         changed();
         return;
       }
@@ -2027,6 +2364,7 @@ export class Account {
       });
     }
     if (
+      !replay &&
       (m.method === "turn/started" || m.method === "turn/completed") &&
       (this.submitted || this.turn)
     ) {
@@ -2060,6 +2398,9 @@ export class Account {
       return;
     }
     if (m.method === "serverRequest/resolved" && p.threadId === c.id) {
+      this.earlyPackets = this.earlyPackets.filter(
+        (item) => item.id !== p.requestId,
+      );
       const req = this.approval.find((item) => item.id === p.requestId);
       if (req) {
         this.resolveApproval(req);
@@ -2069,66 +2410,82 @@ export class Account {
     }
     const running =
       !this.dispatchPending && this.busy && (this.submitted || this.turn);
+    const turn = p.turnId || p.turn?.id;
+    if (p.turnId && p.turn?.id && p.turnId !== p.turn.id) return;
     if (m.id != null) {
+      const approval =
+        m.method === "item/commandExecution/requestApproval" ||
+        m.method === "item/fileChange/requestApproval";
+      if (approval && running && c.id && p.threadId === c.id && p.turnId) {
+        if (!this.turn && !c.seenTurn(p.turnId)) return this.holdEarly(m);
+        if (this.turn === p.turnId) {
+          if (this.approval.some((item) => item.id === m.id)) return;
+          this.approvalEpochs.set(m, this.epoch);
+          this.approval.push(m);
+          c.task?.record("等待审批");
+          changed();
+          return;
+        }
+      }
+      this.rejectRequest(m.id);
       if (
-        [
-          "item/commandExecution/requestApproval",
-          "item/fileChange/requestApproval",
-        ].includes(m.method) &&
+        !approval &&
         running &&
         p.threadId === c.id &&
-        (this.turn ? p.turnId === this.turn : !c.seenTurn(p.turnId))
+        (!this.turn || this.turn === p.turnId)
       ) {
-        if (this.approval.some((item) => item.id === m.id)) return;
-        this.approval.push(m);
-        if (this.turn) c.task?.record("等待审批");
+        this.error =
+          "当前版本无法处理此交互请求，未授权。请在原生窗口核对任务。";
         changed();
-      } else
-        void this.write({
-          id: m.id,
-          error: { code: -32601, message: "Unsupported request" },
-        }).catch(() => {});
+      }
       return;
     }
     if (
-      this.submitted &&
-      !this.dispatchPending &&
-      !this.turn &&
+      running &&
+      c.id &&
       p.threadId === c.id &&
-      p.turnId &&
-      !c.seenTurn(p.turnId)
+      !this.turn &&
+      turn &&
+      !c.seenTurn(turn)
     ) {
-      // Notifications can race the turn/start reply. Hold just the latest
-      // snapshots until the server confirms which turn belongs to this send.
-      if (m.method === "thread/tokenUsage/updated") {
-        this.earlyUsage = p;
-        return;
-      }
-      if (m.method === "turn/plan/updated") {
-        this.earlyPlan = p;
-        return;
-      }
-    }
-    if (m.method === "thread/tokenUsage/updated") {
-      // The last snapshot may arrive just after completion or a tab change.
-      const target = c.id === p.threadId ? c : this.cache.get(p.threadId);
+      // A notification is not an acknowledgement. It can belong to a prior
+      // timed-out attempt, even when both attempts share a thread and text.
+      this.holdEarly(m);
       if (
-        !this.ready ||
-        !target?.task ||
-        target.id !== p.threadId ||
-        target.task.id !== p.turnId ||
-        (target === c && this.submitted && !this.turn)
+        c.pendingCheck &&
+        !c.pendingCheck.checking &&
+        (m.method === "turn/started" || m.method === "turn/completed")
       )
-        return;
-      target.task.snapshot(p.tokenUsage);
-      if (target.task.outcome) this.journal.amend(target.id, target.task);
-      if (target === c || target.task.outcome) changed();
+        void this.checkSubmission();
       return;
     }
-    if (!running || !c.id || c.id !== p.threadId) return;
-    const turn = p.turnId || p.turn?.id;
-    if (this.turn && turn && this.turn !== turn) return;
-    if (!this.turn && turn && c.seenTurn(turn)) return;
+    if (m.method === "thread/tokenUsage/updated") {
+      // Correct both neighbors if the preceding turn's final sample arrives
+      // late. Do not route a historical snapshot into the active task.
+      if (!this.ready || !p.threadId || !p.turnId) return;
+      const target = c.id === p.threadId ? c : this.cache.get(p.threadId);
+      const task = target?.task;
+      if (!task || task.id !== p.turnId || !task.started) {
+        this.journal.amendSnapshot(p.threadId, p.turnId, p.tokenUsage);
+        if (task && task.previousTurn === p.turnId)
+          this.alignUsage(p.threadId, task);
+        changed();
+        return;
+      }
+      task.snapshot(p.tokenUsage);
+      this.alignUsage(p.threadId, task);
+      if (task.outcome) this.journal.amend(p.threadId, task);
+      if (target === c || task.outcome) changed();
+      return;
+    }
+    if (
+      !running ||
+      !c.id ||
+      c.id !== p.threadId ||
+      !this.turn ||
+      turn !== this.turn
+    )
+      return;
     switch (m.method) {
       case "error":
         if (p.willRetry) {
@@ -2149,12 +2506,28 @@ export class Account {
       case "turn/diff/updated":
         c.diff = p.diff;
         break;
+      case "item/fileChange/patchUpdated":
+        this.rememberChanges(p.itemId, p.changes);
+        break;
       case "item/started":
+        if (p.item?.type === "fileChange")
+          this.rememberChanges(p.item.id, p.item.changes);
         this.doing = activity(p.item?.type);
         if (this.turn) c.task?.record(this.doing);
         break;
       case "item/agentMessage/delta":
       case "item/completed": {
+        if (p.item?.type === "fileChange") {
+          this.fileOperations.delete(p.item.id);
+          for (const req of this.approval)
+            if (
+              req.method === "item/fileChange/requestApproval" &&
+              p.item.id &&
+              req.params.itemId === p.item.id
+            )
+              this.resolveApproval(req);
+          break;
+        }
         if (p.item && p.item.type !== "agentMessage") return;
         const id = p.itemId || p.item?.id;
         let line = c.messages.at(-1);
@@ -2241,6 +2614,12 @@ export class BrowserLogin {
       const profile =
         target?.profile ?? (this.candidate ??= await newProfile(label.trim()));
       const current = accounts.get(profile.key);
+      if (
+        current?.removedElsewhere ||
+        current?.bindingConflict ||
+        (target && target !== current)
+      )
+        throw Error("账号设置已变化，请重新打开工作台后核对。");
       if (current?.busy || current?.ready)
         throw Error("请先断开该账号，再重新登录。");
       if (this.cancelling) throw Error("已取消登录");
@@ -2250,6 +2629,8 @@ export class BrowserLogin {
       });
       if (this.cancelling) throw Error("已取消登录");
       const hash = await ownerHash(profile, email);
+      if (accounts.get(profile.key) !== current)
+        throw Error("账号已变化，未恢复旧标签。请核对账号列表。");
       if (this.cancelling) throw Error("已取消登录");
       try {
         verifyIdentity(email, current, hash);
