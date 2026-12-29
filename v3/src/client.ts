@@ -94,6 +94,7 @@ export type Message = {
   id?: string;
   failure?: string;
   streaming?: boolean;
+  commentary?: boolean;
 };
 export const updates = new EventTarget();
 export const changed = () => updates.dispatchEvent(new Event("update"));
@@ -352,6 +353,17 @@ export class Conversation {
   messages: Message[] = [];
   constructor(public dir: string) {}
 }
+// A reservation belongs to one dedicated conversation. It is never persisted
+// or inferred from a prompt, a display name or a server-provided title.
+export type TeamSeat = {
+  chat: Conversation;
+  label: string;
+  valid: () => boolean;
+  detached?: boolean;
+  interrupted?: boolean;
+  answer?: { turnId: string; text: string };
+};
+
 export const accounts = new Map<string, Account>();
 export const listening = listen<{ key: string; epoch: string; msg: Packet }>(
   "codex",
@@ -388,6 +400,10 @@ function verifyIdentity(email: string, target?: Account, hash?: string) {
 }
 
 export class Account {
+  team?: TeamSeat;
+  get occupied() {
+    return this.busy || !!this.team;
+  }
   epoch = "";
   email = "";
   plan = "";
@@ -487,6 +503,7 @@ export class Account {
     if (
       !this.ready ||
       this.nativeOpening ||
+      this.team ||
       this.nativeAction ||
       (close && (this.busy || this.approval.length))
     )
@@ -525,7 +542,7 @@ export class Account {
     );
   }
   selectModel(id: string) {
-    if (!this.ready || this.busy || this.modelsLoading) return;
+    if (!this.ready || this.occupied || this.modelsLoading) return;
     const model = this.models.find((m) => m.id === id);
     if (id && !model) return;
     this.chat.model = id;
@@ -537,7 +554,7 @@ export class Account {
   selectEffort(value: string) {
     if (
       !this.ready ||
-      this.busy ||
+      this.occupied ||
       this.modelsLoading ||
       (value && !this.activeModel?.efforts.includes(value))
     )
@@ -591,6 +608,7 @@ export class Account {
   get nativeWindowBlock() {
     if (!this.ready) return "请先连接账号";
     if (this.removedElsewhere || this.bindingConflict) return "请先核对账号";
+    if (this.team) return "协作期间请在当前工作区处理任务";
     if (this.nativeOpening || this.nativeAction) return "正在处理原生窗口";
     if (this.busy && !this.turn) return "正在准备或核对任务";
     return "";
@@ -734,7 +752,7 @@ export class Account {
   }
   async reloadCurrent() {
     const c = this.chat;
-    if (!c.id || this.busy || !this.ready) return;
+    if (!c.id || this.occupied || !this.ready) return;
     await this.open(
       this.list.find((t) => t.id === c.id) ?? {
         id: c.id,
@@ -931,6 +949,7 @@ export class Account {
   private checkedReset?: number;
   get canCompose() {
     return (
+      !this.team &&
       this.ready &&
       !this.failedOpen &&
       !this.chat.pendingCheck &&
@@ -944,6 +963,9 @@ export class Account {
     return this.usage.blocked;
   }
   get sendBlocked() {
+    return !!this.team || this.dispatchBlocked;
+  }
+  private get dispatchBlocked() {
     return (
       this.removedElsewhere ||
       this.applyingDraftSettings ||
@@ -1023,7 +1045,8 @@ export class Account {
     );
   }
   restoreDraft(c: Conversation) {
-    if (!this.ready || this.busy || !this.unlistedDrafts.includes(c)) return;
+    if (!this.ready || this.occupied || !this.unlistedDrafts.includes(c))
+      return;
     this.failedOpen = undefined;
     c.writable = c.attached = false;
     this.chat = c;
@@ -1189,6 +1212,9 @@ export class Account {
       if (!this.restoredDrafts) return !this.draftError;
       const rows: DraftRow[] = [];
       for (const c of new Set([this.chat, ...this.cache.values()])) {
+        // A new team prompt has no stable draft key until thread/start.
+        // Keep an unrelated unsent "new:<project>" draft intact.
+        if (this.team?.chat === c && !c.id) continue;
         const pending =
           c.pendingCheck ??
           (this.chat === c && this.submitted
@@ -1343,6 +1369,7 @@ export class Account {
     }
   }
   close(reason = "") {
+    if (this.team) this.team.detached = true;
     const epoch = this.epoch;
     for (const c of new Set([this.chat, ...this.cache.values()])) {
       if (c.pendingCheck)
@@ -1802,7 +1829,7 @@ export class Account {
     }
   }
   fresh(dir: string, transferDraft = false) {
-    if (this.busy) return;
+    if (this.occupied) return;
     if (this.failedOpen && transferDraft) return;
     this.failedOpen = undefined;
     const previous = this.chat;
@@ -1826,7 +1853,7 @@ export class Account {
     changed();
   }
   async open(e: Entry) {
-    if (this.busy || !this.ready || this.removedElsewhere) return;
+    if (this.occupied || !this.ready || this.removedElsewhere) return;
     if (this.nativeOpening) {
       this.failedOpen = { ...e };
       this.error = "打开会话失败。原生窗口正在启动，请稍后重新打开。";
@@ -2353,13 +2380,30 @@ export class Account {
     );
   }
   send() {
+    if (this.team) return Promise.resolve();
     return this.submit(false);
   }
   async sendCopy(expectedId: string) {
-    if (!expectedId || expectedId !== this.chat.id) return;
+    if (this.team || !expectedId || expectedId !== this.chat.id) return;
     await this.submit(true);
   }
-  private async submit(copy: boolean) {
+  async sendTeam(seat: TeamSeat, text: string) {
+    if (
+      this.team !== seat ||
+      seat.chat !== this.chat ||
+      !seat.valid() ||
+      this.busy ||
+      this.chat.draft ||
+      this.dispatchBlocked
+    )
+      return;
+    this.chat.draft = text;
+    seat.answer = undefined;
+    await this.submit(false, seat);
+  }
+  private async submit(copy: boolean, seat?: TeamSeat) {
+    const blocked = () =>
+      this.dispatchBlocked || (!!seat && (this.team !== seat || !seat.valid()));
     const c = this.chat,
       original = c.id,
       freshThread = !original,
@@ -2370,8 +2414,7 @@ export class Account {
       changed();
       return;
     }
-    if (!text.trim() || !this.ready || this.busy || !c.dir || this.sendBlocked)
-      return;
+    if (!text.trim() || !this.ready || this.busy || !c.dir || blocked()) return;
     this.trace.begin();
     const trace = this.trace.current;
     this.trace.record("before", {
@@ -2400,7 +2443,7 @@ export class Account {
         this.chat !== c ||
         c.id !== original ||
         c.draft !== text ||
-        this.sendBlocked
+        blocked()
       )
         return;
     }
@@ -2410,6 +2453,10 @@ export class Account {
         (v) => acknowledged.get(v) !== v.writeAttempt,
       );
       if (!others.length) return true;
+      if (seat) {
+        c.sendError = "其他账号有重叠的写入任务，协作写入已取消。";
+        return false;
+      }
       const names = others.map((v) => v.profile.name).join("、");
       if (
         typeof window.confirm !== "function" ||
@@ -2457,13 +2504,15 @@ export class Account {
           this.chat !== c ||
           this.removedElsewhere ||
           !this.ready ||
-          this.sendBlocked
+          blocked()
         ) {
           writer.release();
           if (this.epoch !== epoch) return;
           throw Error("账号或会话已变化，请核对草稿后重试。");
         }
         c.releaseWriter = writer.release;
+        if (seat && writer.conflict)
+          throw Error("另一窗口正在写入该项目，协作写入已取消。");
         if (
           writer.conflict &&
           !window.confirm(
@@ -2500,7 +2549,7 @@ export class Account {
                   : "需要更新") +
                 "，请在原生窗口完成设置后重新连接，或切回只读。草稿已保留。",
             );
-          if (this.sendBlocked)
+          if (blocked())
             throw Error(
               this.quotaBlocked
                 ? quotaMessage
@@ -2518,6 +2567,18 @@ export class Account {
         if (this.epoch !== epoch) return;
         if (c.pendingCheck) throw Error("收到了原任务的回执，请先核对原会话。");
         const id = r.thread?.id;
+        if (
+          seat &&
+          freshThread &&
+          (typeof id !== "string" ||
+            this.cache.has(id) ||
+            this.list.some((t) => t.id === id) ||
+            r.thread?.turns?.length ||
+            hasRunningTurn(r.thread) ||
+            r.thread?.forkedFromId ||
+            r.thread?.parentThreadId)
+        )
+          throw Error("无法确认独立的协作会话，任务未发送。");
         if (
           id &&
           (r.sandbox?.type === "readOnly" ||
@@ -2543,7 +2604,7 @@ export class Account {
           throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
         // A verified new thread is already allocated. Preserve its ID even
         // if sending the first turn must wait for a quota refresh.
-        if (this.sendBlocked && method === "thread/resume")
+        if (blocked() && method === "thread/resume")
           throw Error(
             this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
           );
@@ -2639,7 +2700,8 @@ export class Account {
           if (this.nativeThread === id) this.nativeThread = null;
         }
         if (!c.id) {
-          this.cache.delete("new:" + normalize(c.dir));
+          const slot = "new:" + normalize(c.dir);
+          if (this.cache.get(slot) === c) this.cache.delete(slot);
           c.name = text.trim().slice(0, 52);
         } else if (method === "thread/fork") {
           const original = Object.assign(new Conversation(c.dir), c, {
@@ -2692,7 +2754,7 @@ export class Account {
         !(await this.claim(c, epoch, text))
       )
         return;
-      if (this.sendBlocked)
+      if (blocked())
         throw Error(
           this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
         );
@@ -2743,7 +2805,7 @@ export class Account {
           throw Error(
             "加密草稿未保存或设置已变化，未发送提问。请核对保存设置后重试。",
           );
-        if (this.sendBlocked || !checkWriters())
+        if (blocked() || !checkWriters())
           throw Error("账号或项目状态已变化，已取消发送。");
       }
       if (
@@ -2755,6 +2817,10 @@ export class Account {
         throw Error("本机草稿设置已变化，未发送。请先核对保存设置。");
       if (!copy && revision !== c.syncRevision)
         throw Error("会话已在其他窗口更新，请先核对历史。提问尚未发送。");
+      // Check again after thread setup, lock acquisition and any encrypted
+      // checkpoint. A cancelled or rebound pair must never send a later stage.
+      if (seat && (this.team !== seat || !seat.valid() || seat.chat !== c))
+        throw Error("协作已停止或账号状态变化，未提交本轮。");
       c.lease?.mark();
       this.dispatchPending = false;
       c.firstTurnUnused = false;
@@ -2907,11 +2973,45 @@ export class Account {
       );
     }
     if (turn.status === "interrupted") this.error = "已停止";
-    for (const m of c.messages) m.streaming = false;
     c.tailStatus = turn.status;
     c.tailStart = this.submitted
       ? c.messages.indexOf(this.submitted)
       : undefined;
+    if (
+      this.team?.chat === c &&
+      c.lastSend?.turnId === turn.id &&
+      turn.status === "completed" &&
+      c.tailStart !== undefined &&
+      c.tailStart >= 0
+    ) {
+      const lastReply = c.messages
+        .slice(c.tailStart + 1)
+        .reverse()
+        .find(
+          (m) =>
+            m.role === "assistant" &&
+            !m.streaming &&
+            !m.commentary &&
+            m.text?.trim(),
+        );
+      const finalItem = Array.isArray(turn.items)
+        ? turn.items
+            .slice()
+            .reverse()
+            .find(
+              (item: Packet) =>
+                item?.type === "agentMessage" &&
+                item.phase !== "commentary" &&
+                typeof item.text === "string" &&
+                item.text.trim(),
+            )
+        : undefined;
+      this.team.answer = {
+        turnId: turn.id,
+        text: (finalItem?.text ?? lastReply?.text ?? "").trim(),
+      };
+    }
+    for (const m of c.messages) m.streaming = false;
     this.submitted = this.turnError = undefined;
     this.turn = this.doing = "";
     this.busy = false;
@@ -2931,6 +3031,7 @@ export class Account {
   }
   async stop() {
     if (!this.turn) return;
+    if (this.team) this.team.interrupted = true;
     const epoch = this.epoch,
       turn = this.turn;
     try {
@@ -3409,6 +3510,7 @@ export class Account {
           line = { role: "assistant", id, text: "" };
           c.messages.push(line);
         }
+        if (p.item?.phase) line.commentary = p.item.phase === "commentary";
         line.text = p.item?.text ?? line.text + p.delta;
         line.streaming = m.method === "item/agentMessage/delta";
         if (line.streaming) {

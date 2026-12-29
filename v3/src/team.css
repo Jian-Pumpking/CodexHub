@@ -1,0 +1,149 @@
+.brandBar .teamButton {
+  color: var(--indigo);
+  background: color-mix(in srgb, var(--indigo) 9%, var(--bg));
+}
+.brandBar .teamButton:hover {
+  background: var(--hover);
+}
+.modal.teamDialog {
+  width: min(690px, 94vw);
+  max-height: 92vh;
+}
+.teamForm,
+.teamForm section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.teamForm section {
+  padding: 14px;
+  gap: 9px;
+  border-radius: 13px;
+  background: var(--side);
+  border: 1px solid var(--line);
+}
+.teamForm > small,
+.teamActions small {
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.6;
+}
+.teamForm small,
+.teamResult > div:nth-child(2) {
+  font-size: 12px;
+  color: var(--muted);
+}
+.teamForm textarea,
+.teamForm select {
+  width: 100%;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  background: var(--bg);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font: inherit;
+  resize: vertical;
+}
+.teamForm textarea:focus,
+.teamForm select:focus {
+  outline: 2px solid var(--indigo);
+  outline-offset: 1px;
+}
+.teamGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.teamLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.teamLine strong {
+  color: var(--indigo);
+  flex: none;
+}
+.teamGrid section:nth-child(2) strong {
+  color: var(--jade);
+}
+.teamModes {
+  border-radius: 11px;
+  background: var(--side);
+  padding: 4px;
+}
+.teamModes button {
+  flex: 1;
+  justify-content: center;
+  color: var(--muted);
+}
+.teamModes button[aria-pressed="true"] {
+  background: var(--bg);
+  color: var(--indigo);
+  box-shadow: 0 1px 4px #15102c1c;
+}
+.teamForm .teamFolder {
+  justify-content: flex-start;
+  min-width: 0;
+  border: 1px dashed var(--line);
+  color: var(--indigo);
+}
+.teamFolder span,
+.teamStage span,
+.teamLine b {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.teamResult pre {
+  max-height: 26vh;
+  overflow: auto;
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  margin: 0;
+  padding: 10px;
+  background: var(--bg);
+  border-radius: 8px;
+}
+.teamResult button {
+  align-self: flex-start;
+  color: var(--indigo);
+}
+.teamForm [role="alert"] {
+  color: var(--warm);
+}
+.teamActions {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.teamActions button {
+  flex: none;
+}
+.teamBanner {
+  justify-content: space-between;
+  color: var(--accent);
+  font-size: 12px;
+  flex: none;
+  padding: 4px 14px;
+  background: var(--soft);
+  border-radius: 0;
+}
+@media (max-width: 880px) {
+  .brandBar .teamButton span {
+    display: none;
+  }
+}
+@media (max-width: 570px) {
+  .teamGrid {
+    grid-template-columns: 1fr;
+  }
+  .teamActions {
+    flex-wrap: wrap;
+  }
+}

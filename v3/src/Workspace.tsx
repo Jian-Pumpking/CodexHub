@@ -125,7 +125,7 @@ function ModelPicker({ account: a }: { account: Account }) {
       ? "沿用 · " + c.savedModel
       : "沿用会话"
     : "默认模型";
-  const disabled = a.busy || a.modelsLoading;
+  const disabled = a.occupied || a.modelsLoading;
   const stale = c.model && !model;
   return (
     <>
@@ -266,7 +266,7 @@ export function Workspace({
     input = useRef<HTMLTextAreaElement>(null);
   const restore = useCallback(
     (text: string) => {
-      if (a.busy || a.failedOpen || c.pendingCheck || a.chat !== c) return;
+      if (a.occupied || a.failedOpen || c.pendingCheck || a.chat !== c) return;
       if (
         c.draft &&
         c.draft !== text &&
@@ -410,7 +410,7 @@ export function Workspace({
           ) : (
             <button
               title="在此栏新建会话"
-              disabled={!a.ready || a.busy}
+              disabled={!a.ready || a.occupied}
               onClick={() => {
                 a.fresh(c.dir);
                 input.current?.focus();
@@ -497,6 +497,11 @@ export function Workspace({
           </button>
         )}
       </header>
+      {a.team && (
+        <button className="teamBanner" onClick={() => dialog("双账号协作")}>
+          <strong>{a.team.label}</strong>查看协作进度 →
+        </button>
+      )}
       {a.nativeThread !== null &&
         (!a.nativeThread || c.id === a.nativeThread) && (
           <div className="notice" role="status">
@@ -507,7 +512,10 @@ export function Workspace({
                   : "已请求打开原生窗口，请核对账号。如需使用 Dot，请在原生窗口操作。")}
             </span>
             {a.nativeThread && (
-              <button disabled={a.busy} onClick={() => void a.reloadCurrent()}>
+              <button
+                disabled={a.occupied}
+                onClick={() => void a.reloadCurrent()}
+              >
                 刷新会话
               </button>
             )}
@@ -592,13 +600,13 @@ export function Workspace({
             </span>
           </div>
           <button
-            disabled={a.busy || a.nativeOpening}
+            disabled={a.occupied || a.nativeOpening}
             onClick={() => void a.open(a.failedOpen!)}
           >
             重新打开
           </button>
           <button
-            disabled={a.busy}
+            disabled={a.occupied}
             onClick={() => a.fresh(a.failedOpen!.cwd || "")}
           >
             新建会话
@@ -706,7 +714,9 @@ export function Workspace({
                   return (
                     <button
                       key={String(label)}
-                      disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
+                      disabled={
+                        a.occupied || !!a.failedOpen || !!c.pendingCheck
+                      }
                       onClick={() => {
                         c.draft += String(text);
                         changed();
@@ -744,14 +754,14 @@ export function Workspace({
                 key={a.key + "-" + c.id + "-" + (i + start)}
                 {...m}
                 restore={restore}
-                disabled={!!m.failure && a.busy}
+                disabled={!!m.failure && a.occupied}
               />
             ))}
           </div>
         )}
       </div>
       {!a.ready &&
-        !a.busy &&
+        !a.occupied &&
         !a.error &&
         !c.sendError &&
         c.messages.length > 0 && (
@@ -848,7 +858,7 @@ export function Workspace({
               )}
             </div>
           )}
-          {!a.busy && writers.length > 0 && (
+          {!a.occupied && writers.length > 0 && (
             <div className="writeWarning" role="status">
               <ShieldCheck />
               <span>
@@ -874,7 +884,10 @@ export function Workspace({
                   ? "所选模型或推理强度已不可用，请重新选择。"
                   : a.modelsError + " 仍可使用默认配置。"}
               </span>
-              <button disabled={a.busy} onClick={() => void a.refreshModels()}>
+              <button
+                disabled={a.occupied}
+                onClick={() => void a.refreshModels()}
+              >
                 刷新模型
               </button>
             </div>
@@ -886,9 +899,11 @@ export function Workspace({
               value={c.draft}
               readOnly={!a.canCompose}
               placeholder={
-                a.turn
-                  ? "可以先写下一条提问，任务结束后手动发送…"
-                  : "描述任务，或提出问题…"
+                a.team
+                  ? "协作期间暂停输入，结束后可在此继续提问。"
+                  : a.turn
+                    ? "可以先写下一条提问，任务结束后手动发送…"
+                    : "描述任务，或提出问题…"
               }
               onChange={(e) => {
                 c.draft = e.target.value;
@@ -896,7 +911,7 @@ export function Workspace({
               }}
               onKeyDown={(e) => {
                 if (
-                  !a.busy &&
+                  !a.occupied &&
                   e.key === "Enter" &&
                   !e.shiftKey &&
                   !e.nativeEvent.isComposing &&
@@ -912,7 +927,7 @@ export function Workspace({
             <div className="tools composerTools">
               <button
                 className="chooseDir"
-                disabled={a.busy || !!a.failedOpen || !!c.pendingCheck}
+                disabled={a.occupied || !!a.failedOpen || !!c.pendingCheck}
                 title={c.dir}
                 onClick={choose}
               >
@@ -927,7 +942,7 @@ export function Workspace({
                 <ShieldCheck />
                 <select
                   aria-label="项目权限"
-                  disabled={a.busy}
+                  disabled={a.occupied}
                   value={c.writable ? "write" : "read"}
                   onChange={(e) => {
                     c.writable = e.target.value === "write";
@@ -945,7 +960,7 @@ export function Workspace({
                 <button
                   className="primary"
                   disabled={!a.turn}
-                  title="停止"
+                  title={a.team ? "停止此账号的任务，取消自动汇总" : "停止"}
                   onClick={() => a.stop()}
                 >
                   <Square />
@@ -980,10 +995,10 @@ export function Workspace({
                 title="核对会话 ID、来源和最近一次发送目标"
                 onClick={() => dialog("会话详情")}
               >
-                {a.busy ? "会话详情" : "继续原会话"} · {c.id.slice(-6)}
+                {a.occupied ? "会话详情" : "继续原会话"} · {c.id.slice(-6)}
               </button>
             )}
-            {c.id && !a.busy && (
+            {c.id && !a.occupied && (
               <button
                 disabled={!c.draft.trim() || a.sendBlocked}
                 title="仅本次在副本中发送，会新增一条记录"
@@ -1012,9 +1027,11 @@ export function Workspace({
                   ·{" "}
                 </>
               )}
-              {a.turn
-                ? "当前任务进行中 · 草稿不会自动发送"
-                : "Enter 发送 · Shift + Enter 换行"}
+              {a.team
+                ? "双账号协作中"
+                : a.turn
+                  ? "当前任务进行中 · 草稿不会自动发送"
+                  : "Enter 发送 · Shift + Enter 换行"}
             </span>
           </div>
         </footer>

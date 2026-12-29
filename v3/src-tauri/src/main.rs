@@ -68,6 +68,39 @@ fn same(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(),b.canonicalize()),(Ok(x),Ok(y)) if x==y || (cfg!(windows) && x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())))
 }
 
+// Resolve directory junctions as well as lexical aliases before allowing
+// both workers to request write access. Never return local paths to the UI.
+fn distinct_workspaces(first: &Path, second: &Path) -> bool {
+    if !first.is_absolute() || !second.is_absolute() || !first.is_dir() || !second.is_dir() {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (first.canonicalize(), second.canonicalize()) else {
+        return false;
+    };
+    !a.ancestors().any(|p| same(p, &b)) && !b.ancestors().any(|p| same(p, &a))
+}
+
+#[tauri::command]
+async fn separate_projects(first: PathBuf, second: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || distinct_workspaces(&first, &second))
+        .await
+        .unwrap_or(false)
+}
+
+#[test]
+fn collaboration_rejects_shared_nested_and_unknown_write_roots() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src = root.join("src");
+    let icons = root.join("icons");
+    assert!(distinct_workspaces(&src, &icons));
+    assert!(!distinct_workspaces(&src, &root));
+    assert!(!distinct_workspaces(&root, &src));
+    assert!(!distinct_workspaces(&src, &icons.join("../src")));
+    assert!(!distinct_workspaces(&root.join("missing-project"), &icons));
+    assert!(!distinct_workspaces(Path::new("src"), &icons));
+    assert!(!distinct_workspaces(&src.join("main.rs"), &icons));
+}
+
 #[tauri::command]
 async fn folder() -> Option<String> {
     rfd::AsyncFileDialog::new()
@@ -511,6 +544,7 @@ fn main() {
             connect,
             disconnect,
             folder,
+            separate_projects,
             packet,
             memory_mode,
             #[cfg(windows)]

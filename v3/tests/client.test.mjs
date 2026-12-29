@@ -5262,3 +5262,395 @@ test("opening the desktop guide leaves a live task running and never retries a f
   assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
   assert.ok(!calls.some((p) => p.method === "turn/interrupt"));
 });
+
+const { TeamRun, plan, teamBlock, summaryPrompt } =
+  await import("../src/collaboration.ts");
+async function collaboration(mode = "read", override = () => undefined) {
+  const { ownerHash } = await import("../src/profiles.ts");
+  const lead = account("A"),
+    peer = account("B"),
+    calls = [];
+  for (const a of [lead, peer]) {
+    a.email = a.key + "@example.test";
+    a.profile.ownerHash = await ownerHash(a.profile, a.email);
+    a.usage.update({ primary: { usedPercent: 20 } }, true, true);
+    a.chat.draft = "private-" + a.key;
+  }
+  const spec = {
+    lead,
+    peer,
+    mode,
+    dir: "D:/src",
+    secondDir: "D:/api",
+    goal: "排查保存异常",
+  };
+  native = () => true;
+  write = (p, key) => {
+    const a = accounts.get(key),
+      id = "team-" + key;
+    calls.push({ ...p, key });
+    if (override(p, a)) return;
+    const result = {
+      initialize: {},
+      "account/read": { account: { type: "chatgpt", email: a.email } },
+      "account/rateLimits/read": {
+        rateLimits: { primary: { usedPercent: 40 } },
+      },
+      "thread/list": { data: [] },
+      "windowsSandbox/readiness": { status: "ready" },
+      "thread/start": setupThread(id, {
+        thread: { id, cwd: p.params?.cwd, turns: [] },
+        cwd: p.params?.cwd,
+        sandbox: {
+          type:
+            p.params?.sandbox === "workspace-write"
+              ? "workspaceWrite"
+              : "readOnly",
+        },
+      }),
+      "thread/resume": setupThread(id, {
+        thread: {
+          id,
+          cwd: "D:/src",
+          turns: [
+            {
+              id: "A1",
+              status: "completed",
+              items: [
+                {
+                  type: "userMessage",
+                  content: [
+                    {
+                      type: "text",
+                      text: calls.find(
+                        (c) => c.key === key && c.method === "turn/start",
+                      )?.params.input[0].text,
+                    },
+                  ],
+                },
+                { type: "agentMessage", text: "result-A" },
+              ],
+            },
+          ],
+        },
+      }),
+      "turn/start": {
+        turn: {
+          id:
+            key +
+            calls.filter((c) => c.key === key && c.method === "turn/start")
+              .length,
+          status: "inProgress",
+        },
+      },
+      "turn/interrupt": {},
+    }[p.method];
+    if (result) a.receive({ id: p.id, result });
+  };
+  const complete = (a, status = "completed", text = "result-" + a.key) => {
+    const id = a.turn;
+    if (status === "completed")
+      notify(a, "item/completed", {
+        threadId: a.chat.id,
+        turnId: id,
+        item: { id: "answer-" + id, type: "agentMessage", text },
+      });
+    notify(a, "turn/completed", {
+      threadId: a.chat.id,
+      turnId: id,
+      turn: {
+        id,
+        status,
+        items: [
+          { type: "commandExecution", text: "private-log" },
+          { type: "agentMessage", text },
+          {
+            type: "agentMessage",
+            phase: "commentary",
+            text: "private-progress",
+          },
+        ],
+      },
+    });
+  };
+  return {
+    lead,
+    peer,
+    spec,
+    run: new TeamRun(spec),
+    calls,
+    complete,
+    sent: () => calls.filter((c) => c.method === "turn/start"),
+  };
+}
+test("team plans depend on intent and bound the untrusted summary input", () => {
+  assert.notDeepEqual(plan("修复崩溃", "read"), plan("调研选型", "read"));
+  assert.notDeepEqual(plan("页面", "read"), plan("撰写文章", "read"));
+  assert.match(summaryPrompt("x".repeat(12000) + "secret"), /已截断/);
+  assert.doesNotMatch(summaryPrompt("x".repeat(12000) + "secret"), /secret/);
+});
+test("team sends concurrently, preserves drafts and summarizes only confirmed final output once", async () => {
+  const { lead, peer, run, complete, sent, calls } = await collaboration();
+  const original = lead.chat,
+    other = peer.chat;
+  const done = run.start();
+  await run.start();
+  await tick();
+  assert.equal(sent().length, 2);
+  assert.notEqual(
+    sent()[0].params.input[0].text,
+    sent()[1].params.input[0].text,
+  );
+  assert.equal(lead.canCompose, false);
+  lead.fresh("D:/x");
+  await peer.send();
+  assert.equal(lead.chat.dir, "D:/src");
+  complete(peer);
+  await tick();
+  assert.equal(sent().length, 2);
+  assert.ok(peer.occupied);
+  complete(lead);
+  await tick();
+  assert.equal(sent().length, 3);
+  const summary = sent()[2];
+  assert.equal(summary.key, "A");
+  assert.equal(summary.params.threadId, "team-A");
+  assert.match(summary.params.input[0].text, /result-B/);
+  assert.doesNotMatch(JSON.stringify(sent()), /private-/);
+  assert.deepEqual(
+    calls
+      .filter((p) => p.method === "thread/start")
+      .map((c) => c.params.sandbox),
+    ["read-only", "read-only"],
+  );
+  complete(lead, "completed", "final");
+  await done;
+  assert.equal(run.summary.answer, "final");
+  assert.equal(run.phase, "已汇总");
+  assert.equal(original.draft, "private-A");
+  assert.equal(other.draft, "private-B");
+  assert.ok(!lead.occupied && !peer.occupied);
+});
+test("team blocks identical identities, missing quota, busy accounts and overlapping directories", async () => {
+  const { lead, peer, spec, run, sent } = await collaboration("split");
+  assert.match(teamBlock({ ...spec, secondDir: spec.dir + "/child" }), /包含/);
+  const email = peer.email;
+  peer.email = lead.email.toLowerCase();
+  assert.match(teamBlock(spec), /独立/);
+  peer.email = email;
+  lead.busy = true;
+  assert.ok(teamBlock(spec));
+  lead.busy = false;
+  peer.usage.exhaust();
+  await run.start();
+  assert.match(run.problem, /额度/);
+  assert.equal(sent().length, 0);
+});
+test("team rejects alias directories and rechecks account availability after path validation", async () => {
+  for (const pass of [true, false]) {
+    const { run, peer, calls } = await collaboration("split");
+    native = (cmd) => {
+      assert.equal(cmd, "separate_projects");
+      if (pass) peer.busy = true;
+      return pass;
+    };
+    await run.start();
+    assert.ok(run.problem);
+    assert.equal(calls.length, 0);
+    assert.equal(peer.chat.draft, "private-B");
+  }
+});
+test("team stops only the outstanding turn and never sends a cancelled summary", async () => {
+  const { run, lead, peer, complete, sent, calls } = await collaboration();
+  const done = run.start();
+  await tick();
+  complete(peer);
+  await tick();
+  run.stop();
+  run.stop();
+  await tick();
+  assert.deepEqual(
+    calls.filter((c) => c.method === "turn/interrupt").map((c) => c.key),
+    ["A"],
+  );
+  complete(lead, "interrupted");
+  await done;
+  assert.equal(run.phase, "已停止");
+  assert.equal(sent().length, 2);
+  assert.equal(run.parts[1].answer, "result-B");
+});
+test("team never summarizes a failed, missing, detached or identity-changed response", async () => {
+  for (const state of ["failed", "blank", "detached", "identity"]) {
+    const { lead, peer, run, sent, complete } = await collaboration();
+    const done = run.start();
+    await tick();
+    if (state === "detached") await peer.close();
+    else
+      complete(
+        peer,
+        state === "failed" ? "failed" : "completed",
+        state === "blank" ? "" : "peer",
+      );
+    await tick();
+    if (state === "identity") peer.profile.ownerHash = "changed";
+    complete(lead);
+    await done;
+    assert.equal(sent().length, 2, state);
+    assert.equal(run.phase, "未汇总", state);
+    assert.equal(run.visible, state !== "identity");
+    assert.ok(!lead.team && !peer.team);
+  }
+});
+test("team denies recycled thread IDs and preserves the original conversation", async () => {
+  const { lead, peer, run, complete, sent } = await collaboration();
+  lead.list.push({ id: "team-A", cwd: "D:/src" });
+  const done = run.start();
+  await tick();
+  complete(peer);
+  await done;
+  assert.deepEqual(
+    sent().map((p) => p.key),
+    ["B"],
+  );
+  assert.equal(lead.chat.draft, "private-A");
+});
+test("team writable modes switch the same primary thread to read-only before synthesis", async () => {
+  for (const mode of ["lead", "split"]) {
+    const { lead, peer, run, sent, calls, complete } =
+      await collaboration(mode);
+    const done = run.start();
+    await tick();
+    assert.equal(lead.chat.writable, true);
+    assert.equal(peer.chat.writable, mode === "split");
+    assert.equal(peer.chat.dir, mode === "split" ? "D:/api" : "D:/src");
+    complete(lead);
+    complete(peer);
+    for (let i = 0; i < 50 && !lead.turn; i++)
+      await new Promise((r) => setTimeout(r, 2));
+    assert.equal(
+      sent().length,
+      3,
+      JSON.stringify([
+        run.problem,
+        run.summary.error,
+        lead.error,
+        calls.map((c) => c.method),
+      ]),
+    );
+    const resumed = calls.find((p) => p.method === "thread/resume");
+    assert.equal(resumed.params.threadId, "team-A");
+    assert.equal(resumed.params.sandbox, "read-only");
+    complete(lead);
+    await done;
+    assert.equal(run.phase, "已汇总");
+    assert.ok(!lead.chat.writable && !peer.chat.writable);
+  }
+});
+
+test("team splits explicit lists without dropping items or splitting sequential steps", () => {
+  const list = "逐项调研\n1. 安装\n2. 升级\n3. 兼容性\n4. 维护";
+  const [a, b] = plan(list, "read");
+  assert.match(a, /第 1、3 项/);
+  assert.match(b, /第 2、4 项/);
+  assert.doesNotMatch(plan("依次完成以下步骤：" + list, "read")[0], /清单第/);
+});
+test("stop while both turn acknowledgements are pending interrupts only after verified replies", async () => {
+  const waiting = [];
+  const { lead, peer, run, calls, complete } = await collaboration(
+    "read",
+    (p, a) => {
+      if (p.method !== "turn/start") return;
+      waiting.push(() =>
+        a.receive({
+          id: p.id,
+          result: { turn: { id: a.key + "-late", status: "inProgress" } },
+        }),
+      );
+      return true;
+    },
+  );
+  const done = run.start();
+  await tick();
+  assert.equal(waiting.length, 2);
+  run.stop();
+  assert.equal(calls.filter((c) => c.method === "turn/interrupt").length, 0);
+  waiting.forEach((f) => f());
+  await tick();
+  assert.deepEqual(
+    calls
+      .filter((c) => c.method === "turn/interrupt")
+      .map((c) => c.params.turnId)
+      .sort(),
+    ["A-late", "B-late"],
+  );
+  complete(lead, "interrupted");
+  complete(peer, "interrupted");
+  await done;
+  assert.equal(run.phase, "已停止");
+});
+test("cancelled setup cannot start a task when a thread allocation arrives late", async () => {
+  const waiting = [];
+  const { run, sent } = await collaboration("read", (p, a) => {
+    if (p.method !== "thread/start") return;
+    waiting.push(() =>
+      a.receive({ id: p.id, result: setupThread("new-" + a.key) }),
+    );
+    return true;
+  });
+  const done = run.start();
+  await tick();
+  assert.equal(waiting.length, 2);
+  run.stop();
+  waiting.forEach((f) => f());
+  await done;
+  assert.equal(sent().length, 0);
+});
+test("team does not transfer a streaming fragment, commentary or a foreign receipt", async () => {
+  const { run, lead, peer, complete, sent } = await collaboration();
+  const done = run.start();
+  await tick();
+  const fields = { threadId: peer.chat.id, turnId: peer.turn };
+  notify(peer, "item/completed", {
+    ...fields,
+    item: {
+      type: "agentMessage",
+      phase: "commentary",
+      id: "note",
+      text: "private",
+    },
+  });
+  notify(peer, "item/agentMessage/delta", {
+    ...fields,
+    itemId: "draft",
+    delta: "partial",
+  });
+  notify(peer, "turn/completed", {
+    ...fields,
+    turn: {
+      id: "unrelated",
+      status: "completed",
+      items: [{ type: "agentMessage", text: "other" }],
+    },
+  });
+  assert.ok(peer.turn);
+  notify(peer, "turn/completed", {
+    ...fields,
+    turn: { id: peer.turn, status: "completed", items: [] },
+  });
+  complete(lead);
+  await done;
+  assert.equal(sent().length, 2);
+  assert.equal(run.parts[1].answer, "");
+});
+test("quota exhaustion while waiting for the peer prevents the third call", async () => {
+  const { run, lead, peer, complete, sent } = await collaboration();
+  const done = run.start();
+  await tick();
+  complete(lead);
+  lead.usage.exhaust();
+  complete(peer);
+  await done;
+  assert.equal(sent().length, 2);
+  assert.match(run.problem, /额度/);
+  assert.ok(run.parts.every((p) => p.answer));
+});

@@ -222,7 +222,10 @@ async function setup(browser, errors, options = {}) {
               approvalsReviewer: "user",
             },
             "thread/start": {
-              thread: { id: "same", cwd: params?.cwd },
+              thread: {
+                id: window.teamTest ? "team-" + key : "same",
+                cwd: params?.cwd,
+              },
               cwd: params?.cwd,
               model: "test",
               sandbox: {
@@ -1394,6 +1397,84 @@ async function run() {
       assert.equal(await page.inputValue("textarea"), "local-only prompt");
     });
     assert.deepEqual(errors, []);
+    await check(
+      "team parallel dispatch and primary summary",
+      async ({ page, click, enterPage }) => {
+        await page.setViewportSize({ width: 960, height: 680 });
+        await enterPage(page);
+        await page.locator(".profile").nth(1).click();
+        await page.waitForSelector(".quotaNotice.warning");
+        await click(".profile");
+        await page.evaluate(() => {
+          window.teamTest = true;
+        });
+        await click(".teamButton");
+        await page
+          .getByLabel("共同任务")
+          .fill("排查导出失败的原因，提出修复方案和回归用例");
+        await click(".teamFolder");
+        await page.screenshot({
+          path: path.join("src-tauri", "target", "alpha24-team.png"),
+        });
+        assert.equal(
+          await page
+            .locator(".teamDialog")
+            .evaluate((el) => el.scrollWidth <= el.clientWidth),
+          true,
+        );
+        await click(".teamActions .primary");
+        await page.waitForFunction(
+          () => window.round.a === 1 && window.round.b === 1,
+        );
+        assert.equal(await page.locator(".teamBanner").count(), 2);
+        assert.equal(
+          await page.locator(".workspace textarea[readonly]").count(),
+          2,
+        );
+        const finish = async (key, id, text) =>
+          page.evaluate(
+            ({ key, id, text }) => {
+              const tag = { threadId: "team-" + key, turnId: id },
+                item = { type: "agentMessage", id: "reply-" + id, text };
+              window.notify(key, "item/completed", { ...tag, item });
+              window.notify(key, "turn/completed", {
+                ...tag,
+                turn: { id, status: "completed", items: [item] },
+              });
+            },
+            { key, id, text },
+          );
+        await finish("b", "t1", "独立验收结果");
+        assert.equal(await page.evaluate(() => window.round.a), 1);
+        await finish("a", "t1", "主账号排查结果");
+        await page.waitForFunction(() => window.round.a === 2);
+        await finish("a", "t2", "汇总的最终结论");
+        await click(".teamButton");
+        await page.getByText("已汇总", { exact: true }).waitFor();
+        assert.equal(
+          await page.locator(".teamResult pre").first().innerText(),
+          "汇总的最终结论",
+        );
+        assert.equal(
+          await page.evaluate(
+            () =>
+              window.calls.filter((p) => p.method === "thread/start").length,
+          ),
+          2,
+        );
+        assert.equal(
+          await page.evaluate(
+            () =>
+              window.calls.some((p) => p.method === "thread/fork") ||
+              !!window.native,
+          ),
+          false,
+        );
+        await page.screenshot({
+          path: path.join("src-tauri", "target", "alpha24-results.png"),
+        });
+      },
+    );
     await require("./recovery.cjs")(check);
     console.log("Desktop smoke passed");
   } finally {

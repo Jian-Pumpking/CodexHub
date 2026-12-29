@@ -3,7 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
+import { TeamPanel } from "./TeamPanel";
+import type { TeamRun } from "./collaboration";
 import {
+  UsersRound,
   Blend,
   ChevronDown,
   ChevronRight,
@@ -167,7 +170,9 @@ function synchronizeProfiles() {
     if (!p) {
       if (v.removedElsewhere) continue;
       const keep =
-        v.busy || v.dirty || [...v.cache.values()].some((c) => c.pendingCheck);
+        v.occupied ||
+        v.dirty ||
+        [...v.cache.values()].some((c) => c.pendingCheck);
       v.retireProfile();
       if (!keep) {
         accounts.delete(key);
@@ -351,10 +356,13 @@ function watchIdle() {
     const clients = [...accounts.values()];
     for (const client of clients) client.releaseIdle();
     if (!document.hasFocus() || document.hidden)
-      setMode(!clients.some((client) => client.busy || client.approval.length));
+      setMode(
+        !clients.some((client) => client.occupied || client.approval.length),
+      );
   };
   const wakeIfWorking = () => {
-    if (idle && [...accounts.values()].some((client) => client.busy)) active();
+    if (idle && [...accounts.values()].some((client) => client.occupied))
+      active();
   };
   const events = ["focus", "keydown", "pointerdown", "wheel", "pointermove"];
   events.forEach((name) =>
@@ -439,6 +447,8 @@ function TraceDialog({ account }: { account: Account }) {
 }
 
 function App() {
+  const [job, setJob] = useState<TeamRun>();
+  const [teamGoal, editGoal] = useState("");
   const [limits, setLimits] = useState(loadLimits);
   const [, update] = useState(0),
     [key, setKey] = useState(profiles[0].key);
@@ -583,7 +593,7 @@ function App() {
       e.preventDefault();
       if (
         (login.active ||
-          [...accounts.values()].some((v) => v.busy || v.dirty)) &&
+          [...accounts.values()].some((v) => v.occupied || v.dirty)) &&
         !confirm("退出会中断登录或任务。未启用本机保存的草稿将清除，确定退出？")
       )
         return;
@@ -669,14 +679,14 @@ function App() {
   }
   async function choose(v: Account = a) {
     const chat = v.chat;
-    if (v.busy || v.failedOpen || chat.pendingCheck) return;
+    if (v.occupied || v.failedOpen || chat.pendingCheck) return;
     const seq = ++intent.current;
     const dir = await pick();
     if (
       !dir ||
       seq !== intent.current ||
       !v.ready ||
-      v.busy ||
+      v.occupied ||
       v.chat !== chat ||
       chat.pendingCheck
     )
@@ -688,7 +698,7 @@ function App() {
     requestProject(v, dir, false);
   }
   function requestProject(v: Account, dir: string, fresh: boolean) {
-    if (!v.ready || v.busy) return;
+    if (!v.ready || v.occupied) return;
     const preferred = projectOwner(dir);
     if (preferred && preferred !== v) {
       select(v.key);
@@ -699,7 +709,7 @@ function App() {
     openProject(v, dir, fresh);
   }
   function openProject(v: Account, dir: string, fresh: boolean, other = false) {
-    if (!v.ready || v.busy || !accounts.has(v.key)) return;
+    if (!v.ready || v.occupied || !accounts.has(v.key)) return;
     if (other && links.get(dir) !== v.profile.ownerHash) {
       dismiss();
       return;
@@ -758,13 +768,13 @@ function App() {
     const seq = ++intent.current;
     select(v.key);
     dialog("");
-    if (v.ready || v.busy) return;
+    if (v.ready || v.occupied) return;
     if (verify || !v.needsLogin) await v.connect();
     if (seq === intent.current && v.needsLogin && accounts.has(v.key))
       manage(v, true);
   }
   async function startLogin() {
-    if (pending || !edit.name.trim() || editing?.busy) return;
+    if (pending || !edit.name.trim() || editing?.occupied) return;
     if (editing?.bindingConflict || editing?.removedElsewhere) {
       setProblem("该账号已在另一窗口变化，请关闭并重新打开工作台后核对。");
       return;
@@ -783,7 +793,7 @@ function App() {
         const managed = await invoke<string[]>("native_status");
         if (managed.includes(editing.key))
           throw Error("请先关闭此账号的托管原生窗口，再重新授权。");
-        if (editing.busy) throw Error("账号正在执行任务，请稍后重试。");
+        if (editing.occupied) throw Error("账号正在执行任务，请稍后重试。");
       }
       if (editing?.ready) {
         setPhase("disconnect");
@@ -871,7 +881,7 @@ function App() {
       pending ||
       v.bindingConflict ||
       v.removedElsewhere ||
-      v.busy ||
+      v.occupied ||
       v.nativeAction ||
       v.nativeOpening ||
       accounts.size === 1
@@ -920,7 +930,7 @@ function App() {
     if (
       !accounts.has(v.key) ||
       v.removedElsewhere ||
-      (v.busy && (thread !== v.chat.id || (chat && chat !== v.chat)))
+      (v.occupied && (thread !== v.chat.id || (chat && chat !== v.chat)))
     )
       return;
     hideDrawer();
@@ -928,7 +938,12 @@ function App() {
       const opening = enter(v);
       const seq = intent.current;
       await opening;
-      if (intent.current !== seq || !v.ready || v.busy || !accounts.has(v.key))
+      if (
+        intent.current !== seq ||
+        !v.ready ||
+        v.occupied ||
+        !accounts.has(v.key)
+      )
         return;
     }
     intent.current++;
@@ -950,6 +965,14 @@ function App() {
     };
     void v.open(entry);
   }
+  function teamView(run: TeamRun) {
+    intent.current++;
+    if (!split) panelBeforeSplit.current = panel;
+    setPair([run.spec.lead.key, run.spec.peer.key]);
+    setKey(run.spec.lead.key);
+    show(false);
+    dialog("");
+  }
   const center = modal === "任务中心" || modal === "用量统计";
   const waiting = all.reduce((n, v) => n + v.approval.length, 0);
   const running = all.filter((v) => v.turn || v.taskSending).length;
@@ -965,8 +988,19 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 23</span>
+        <span className="alpha">Alpha 24</span>
         <div className="grow" />
+        <button
+          className="teamButton"
+          aria-label="双账号协作"
+          title={job?.phase ?? "双账号协作"}
+          onClick={() => dialog("双账号协作")}
+        >
+          <UsersRound />
+          <span>
+            {job?.active ? job.phase : job ? "协作结果" : "双账号协作"}
+          </span>
+        </button>
         <button
           className="splitSwitch"
           aria-pressed={split}
@@ -1200,7 +1234,7 @@ function App() {
           )}
           <button
             className="new"
-            disabled={!a.ready || a.busy}
+            disabled={!a.ready || a.occupied}
             onClick={() => {
               a.fresh(c.dir);
               hideDrawer();
@@ -1212,7 +1246,7 @@ function App() {
           </button>
           {a.ready && a.hasUnassignedDraft && (
             <button
-              disabled={a.busy}
+              disabled={a.occupied}
               onClick={() => {
                 a.fresh("");
                 hideDrawer();
@@ -1252,7 +1286,7 @@ function App() {
                   key={draft.id || draft.dir}
                   title={draft.dir}
                   className="thread"
-                  disabled={a.busy}
+                  disabled={a.occupied}
                   onClick={() => {
                     a.restoreDraft(draft);
                     hideDrawer();
@@ -1289,7 +1323,7 @@ function App() {
                   </button>
                   <button
                     title="在该项目新建"
-                    disabled={a.busy}
+                    disabled={a.occupied}
                     onClick={() => requestProject(a, dir, true)}
                   >
                     <Plus />
@@ -1299,7 +1333,7 @@ function App() {
                   items.map((t) => (
                     <button
                       key={t.id}
-                      disabled={a.busy || a.nativeOpening}
+                      disabled={a.occupied || a.nativeOpening}
                       title={title(t)}
                       className={"thread " + (t.id === c.id ? "active" : "")}
                       onClick={() => {
@@ -1339,7 +1373,10 @@ function App() {
               </button>
             )}
           </div>
-          <button disabled={!a.ready || a.busy} onClick={() => void choose()}>
+          <button
+            disabled={!a.ready || a.occupied}
+            onClick={() => void choose()}
+          >
             <FolderPlus />
             打开项目<kbd>Ctrl O</kbd>
           </button>
@@ -1406,11 +1443,13 @@ function App() {
         >
           <div
             className={
-              center
-                ? "modal centerDialog"
-                : modal === "账号管理"
-                  ? "modal accountOverview"
-                  : "modal"
+              modal === "双账号协作"
+                ? "modal teamDialog"
+                : center
+                  ? "modal centerDialog"
+                  : modal === "账号管理"
+                    ? "modal accountOverview"
+                    : "modal"
             }
             role="dialog"
             aria-modal="true"
@@ -1423,7 +1462,34 @@ function App() {
                 <X />
               </button>
             </header>
-            {center ? (
+            {modal === "双账号协作" ? (
+              <TeamPanel
+                active={a}
+                pair={pair}
+                job={job}
+                goal={teamGoal}
+                edit={editGoal}
+                manage={() => dialog("账号管理")}
+                start={(run) => {
+                  if (job?.active) return;
+                  setJob(run);
+                  editGoal("");
+                  teamView(run);
+                  void run.start().then(() => {
+                    if (run.phase === "未启动")
+                      dialog((current) => current || "双账号协作");
+                  });
+                }}
+                back={() => job && teamView(job)}
+                reset={() => {
+                  if (job && !job.active) {
+                    if (job.visible && !job.summary.answer)
+                      editGoal(job.spec.goal);
+                    setJob(undefined);
+                  }
+                }}
+              />
+            ) : center ? (
               <Suspense fallback={<p role="status">正在加载本机记录…</p>}>
                 <ActivityCenter
                   accounts={all}
@@ -1499,13 +1565,13 @@ function App() {
                   。切换账号只会打开项目，原会话和草稿留在原账号。
                   {!project.preferred.ready
                     ? "请先连接首选账号。"
-                    : project.preferred.busy
+                    : project.preferred.occupied
                       ? "首选账号正在处理任务。"
                       : ""}
                 </p>
                 <div className="tools">
                   <button
-                    disabled={a.busy || !a.ready}
+                    disabled={a.occupied || !a.ready}
                     onClick={() => openProject(a, project.dir, project.fresh)}
                   >
                     仍用{a.profile.name}
@@ -1514,7 +1580,7 @@ function App() {
                     className="primary"
                     disabled={
                       !project.preferred.ready ||
-                      project.preferred.busy ||
+                      project.preferred.occupied ||
                       !!project.preferred.failedOpen ||
                       !!project.preferred.chat.pendingCheck
                     }
@@ -1617,6 +1683,7 @@ function App() {
                         <button
                           title="编辑"
                           disabled={
+                            !!v.team ||
                             v.removedElsewhere ||
                             v.bindingConflict ||
                             v.nativeOpening ||
@@ -1627,7 +1694,9 @@ function App() {
                           <Pencil />
                         </button>
                         <button
-                          disabled={v.busy || v.nativeOpening || v.nativeAction}
+                          disabled={
+                            v.occupied || v.nativeOpening || v.nativeAction
+                          }
                           title={v.ready ? "断开" : "连接"}
                           onClick={() =>
                             v.ready ? void v.close() : void enter(v)
@@ -1810,7 +1879,7 @@ function App() {
                 <button
                   className="primary signIn"
                   disabled={
-                    editing.busy ||
+                    editing.occupied ||
                     pending ||
                     (!!editing.profile.ownerHash && !loginEmail.trim())
                   }
@@ -1822,7 +1891,7 @@ function App() {
                 </button>
                 <button
                   className="linkButton"
-                  disabled={pending || editing.busy || editing.ready}
+                  disabled={pending || editing.occupied || editing.ready}
                   onClick={() => {
                     editing.needsLogin = false;
                     void enter(editing);
@@ -1854,7 +1923,7 @@ function App() {
                     <p>账号目录</p>
                     <div className="accountPath">{edit.home}</div>
                     <button
-                      disabled={editing.busy || pending}
+                      disabled={editing.occupied || pending}
                       className="reauth"
                       onClick={() => manage(editing, true)}
                     >
@@ -1864,7 +1933,7 @@ function App() {
                     <div className="tools">
                       <button
                         disabled={
-                          accounts.size === 1 || editing.busy || pending
+                          accounts.size === 1 || editing.occupied || pending
                         }
                         onClick={remove}
                       >

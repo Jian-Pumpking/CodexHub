@@ -144,7 +144,7 @@ function NativeRow({
   running: boolean | undefined;
   refresh: () => void;
 }) {
-  const locked = v.nativeOpening || v.nativeAction || !v.ready;
+  const locked = !!v.team || v.nativeOpening || v.nativeAction || !v.ready;
   async function control(action: "focus" | "close" | "restart") {
     if (
       action !== "focus" &&
