@@ -5654,3 +5654,397 @@ test("quota exhaustion while waiting for the peer prevents the third call", asyn
   assert.match(run.problem, /额度/);
   assert.ok(run.parts.every((p) => p.answer));
 });
+
+function confirmedHistory(id = "thread", turn = "t1", text = "recovered") {
+  const h = setupThread(id);
+  h.thread.turns = [
+    {
+      id: turn,
+      status: "completed",
+      items: [
+        { type: "agentMessage", id: "item1", phase: "final_answer", text },
+      ],
+    },
+  ];
+  return h;
+}
+test("an idle hint or silence recovers an exact terminal turn once for both starts and resumes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1800000000000 });
+  for (const route of ["start", "resume"]) {
+    const a = account();
+    let running = false;
+    const calls = replyOn(a, (p) => {
+      if (p.method === "turn/start") running = true;
+      return {
+        "thread/read": running ? confirmedHistory() : setupThread("thread"),
+        "thread/start": setupThread("thread"),
+        "thread/resume": setupThread("thread"),
+        "turn/start": { turn: { id: "t1", status: "inProgress" } },
+        "thread/list": { data: [] },
+      }[p.method];
+    });
+    if (route === "resume")
+      await a.open({ id: "thread", cwd: "D:/src", name: "old" });
+    else a.fresh("D:/src");
+    a.chat.draft = "continue";
+    await a.send();
+    assert.equal(a.turn, "t1");
+    a.chat.draft = "next";
+    if (route === "resume")
+      notify(a, "thread/status/changed", { status: { type: "idle" } });
+    t.mock.timers.tick(route === "resume" ? 1300 : 45001);
+    await tick();
+    assert.equal(a.busy, false);
+    assert.equal(a.chat.id, "thread");
+    assert.equal(a.chat.draft, "next");
+    assert.equal(a.chat.task.outcome, "completed");
+    notify(a, "turn/completed", { turn: { id: "t1", status: "completed" } });
+    assert.deepEqual(
+      a.chat.messages.filter((m) => m.role === "assistant").map((m) => m.text),
+      ["recovered"],
+    );
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+    assert.equal(calls.filter((p) => p.method === "thread/fork").length, 0);
+    assert.equal(
+      calls.filter((p) => p.method === "thread/read").length,
+      route === "resume" ? 2 : 1,
+    );
+  }
+});
+test("active, mismatched, truncated and stale readbacks never unlock a running task", async () => {
+  const a = account();
+  prepare(a);
+  let history;
+  const calls = replyOn(a, (p) =>
+    p.method === "turn/start"
+      ? { turn: { id: "t1", status: "inProgress" } }
+      : p.method === "thread/read"
+        ? history
+        : { data: [] },
+  );
+  await a.send();
+  const live = confirmedHistory();
+  live.thread.status.type = "active";
+  live.thread.turns[0].status = "inProgress";
+  const wrongFolder = confirmedHistory();
+  wrongFolder.thread.cwd = "D:/new";
+  const conflict = confirmedHistory();
+  conflict.thread.turns[0].items.unshift({
+    type: "userMessage",
+    content: [{ type: "text", text: "unrelated" }],
+  });
+  for (history of [
+    live,
+    confirmedHistory("other"),
+    confirmedHistory("thread", "stale"),
+    wrongFolder,
+    conflict,
+    { ...confirmedHistory(), turnsBackwardsCursor: "more" },
+  ]) {
+    await a.verifyRunning();
+    assert.equal(a.busy, true);
+    assert.equal(a.turn, "t1");
+    assert.equal(a.chat.messages.length, 1);
+  }
+  assert.ok(a.turnNotice);
+  assert.equal(calls.filter((p) => p.method === "turn/interrupt").length, 0);
+  history = confirmedHistory();
+  await a.verifyRunning();
+  assert.equal(a.busy, false);
+  assert.equal(a.turnNotice, "");
+});
+test("a read finishing after a live completion cannot overwrite a newer task or draft", async () => {
+  const a = account();
+  prepare(a);
+  let request;
+  let next = 0;
+  replyOn(a, (p) => {
+    if (p.method === "thread/read") {
+      request = p;
+      return;
+    }
+    return p.method === "turn/start"
+      ? { turn: { id: "t" + ++next, status: "inProgress" } }
+      : { data: [] };
+  });
+  await a.send();
+  const check = a.verifyRunning();
+  await a.verifyRunning();
+  notify(a, "turn/completed", { turn: { id: "t1", status: "completed" } });
+  a.chat.draft = "new";
+  await a.send();
+  a.receive({ id: request.id, result: confirmedHistory() });
+  await check;
+  assert.ok(a.busy);
+  assert.equal(a.turn, "t2");
+  assert.equal(a.chat.messages.at(-1).text, "new");
+  notify(a, "turn/completed", { turn: { id: "t2", status: "completed" } });
+});
+test("completion during an uncertain submission read queues a second read without replay", async () => {
+  const a = account();
+  prepare(a, "once");
+  let req;
+  const calls = replyOn(a, (p) => {
+    if (p.method === "thread/read") req = p;
+  });
+  const orig = window.setTimeout;
+  let expire;
+  window.setTimeout = (fn) => {
+    expire = fn;
+    return 0;
+  };
+  let work;
+  try {
+    work = a.send();
+  } finally {
+    window.setTimeout = orig;
+  }
+  expire();
+  await work;
+  await tick();
+  assert.ok(req && a.chat.pendingCheck.checking);
+  const first = req.id;
+  notify(a, "turn/completed", {
+    turnId: "t",
+    turn: { id: "t", status: "completed" },
+  });
+  const history = setupThread("thread");
+  history.thread.status.type = "active";
+  history.thread.turns = [{ id: "t", status: "inProgress", items: [] }];
+  a.receive({ id: first, result: history });
+  await tick();
+  assert.notEqual(req.id, first);
+  a.receive({ id: req.id, result: confirmedHistory("thread", "t") });
+  await tick();
+  assert.equal(a.chat.pendingCheck.idle, true);
+  assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+  assert.equal(calls.filter((p) => p.method === "thread/read").length, 2);
+});
+test("terminal-only replies render and final snapshots replace partial text without duplicating items", async () => {
+  for (const stream of [false, true]) {
+    const a = account();
+    prepare(a, "once");
+    replyOn(a, (p) =>
+      p.method === "turn/start"
+        ? { turn: { id: "t1", status: "inProgress" } }
+        : { data: [] },
+    );
+    await a.send();
+    if (stream)
+      notify(a, "item/agentMessage/delta", {
+        turnId: "t1",
+        itemId: "item1",
+        delta: "rec",
+      });
+    notify(a, "turn/completed", {
+      turnId: "t1",
+      turn: confirmedHistory().thread.turns[0],
+    });
+    assert.equal(a.chat.task.outcome, "completed");
+    assert.deepEqual(
+      a.chat.messages.filter((m) => m.role === "assistant").map((m) => m.text),
+      ["recovered"],
+    );
+  }
+});
+test("stop releases only the finished partner while the other side waits for a confirmed outcome", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1800000000000 });
+  const { run, lead, peer, calls, complete } = await collaboration(
+    "read",
+    (p, a) => {
+      if (p.method !== "thread/read") return;
+      const h = confirmedHistory("team-B", "B1");
+      h.thread.turns[0].status = "interrupted";
+      h.thread.turns[0].items = [];
+      a.receive({ id: p.id, result: h });
+      return true;
+    },
+  );
+  const done = run.start();
+  await tick();
+  complete(lead);
+  await tick();
+  notify(peer, "thread/closed", { threadId: peer.chat.id });
+  run.stop();
+  await tick();
+  assert.ok(!lead.occupied && peer.occupied);
+  assert.equal(peer.turn, "B1");
+  lead.fresh("D:/new");
+  lead.chat.draft = "keep me";
+  t.mock.timers.tick(1600);
+  await tick();
+  await done;
+  assert.equal(run.phase, "已停止");
+  assert.ok(!lead.occupied && !peer.occupied);
+  assert.equal(lead.chat.draft, "keep me");
+  assert.equal(calls.filter((p) => p.method === "turn/start").length, 2);
+  assert.equal(calls.filter((p) => p.method === "turn/interrupt").length, 1);
+});
+test("unconfirmed history releases the finished peer without interrupting the live task", async () => {
+  const { run, lead, peer, calls, complete } = await collaboration(
+    "read",
+    (p, a) => {
+      if (p.method !== "thread/read") return;
+      a.receive({ id: p.id, result: confirmedHistory("team-B", "wrong") });
+      return true;
+    },
+  );
+  const done = run.start();
+  await tick();
+  complete(lead);
+  await tick();
+  await peer.verifyRunning();
+  await peer.verifyRunning();
+  assert.equal(lead.occupied, false);
+  assert.equal(peer.turn, "B1");
+  complete(peer);
+  await done;
+  assert.equal(run.phase, "未汇总");
+  assert.equal(calls.filter((p) => p.method === "turn/interrupt").length, 0);
+});
+test("only the exact idle owner releases a CLI writer, retaining the original ID and draft", async () => {
+  const { ownerHash } = await import("../src/profiles.ts");
+  const { threadKey } = await import("../src/threadLock.ts");
+  const a = account("a");
+  const events = mockLive(a);
+  a.profile.ownerHash = await ownerHash(a.profile, a.email);
+  await a.send();
+  await tick();
+  a.chat.draft = "next";
+  const ticket = threadKey(a.profile.ownerHash, "thread");
+  assert.equal(await a.releaseIdleWriter(threadKey("wrong", "thread")), false);
+  assert.equal(
+    await a.releaseIdleWriter(threadKey(a.profile.ownerHash, "other")),
+    false,
+  );
+  assert.equal(await a.releaseIdleWriter(), false);
+  a.busy = true;
+  assert.equal(await a.releaseIdleWriter(ticket), false);
+  a.busy = false;
+  a.chat.pendingCheck = {};
+  assert.equal(await a.releaseIdleWriter(ticket), false);
+  a.chat.pendingCheck = undefined;
+  assert.equal(await a.releaseIdleWriter(ticket), true);
+  assert.equal(a.chat.draft, "next");
+  assert.equal(a.chat.id, "thread");
+  assert.equal(a.chat.attached, false);
+  assert.equal(a.chat.needsHistorySync, true);
+  assert.equal(events.filter(([m]) => m === "disconnect").length, 1);
+  assert.equal(events.filter(([m]) => m === "turn/start").length, 1);
+});
+test("a late team receipt updates its own row without triggering a new summary", async () => {
+  let lost;
+  const { run, lead, peer, complete, calls } = await collaboration(
+    "read",
+    (p, a) => {
+      if (p.method !== "turn/start" || a.key !== "B") return;
+      lost = p.id;
+      return true;
+    },
+  );
+  const old = window.setTimeout,
+    clear = window.clearTimeout;
+  const handlers = new Map();
+  window.setTimeout = (fn, ms) => {
+    const k = {};
+    handlers.set(k, fn);
+    return k;
+  };
+  window.clearTimeout = (k) => handlers.delete(k);
+  try {
+    const pending = run.start();
+    await tick();
+    complete(lead);
+    await tick();
+    assert.ok(lost);
+    for (const fn of [...handlers.values()]) fn();
+    await tick();
+    await pending;
+    const lookup = calls.find(
+      (p) => p.method === "thread/read" && p.key === "B",
+    );
+    if (lookup)
+      peer.receive({
+        id: lookup.id,
+        result: {
+          thread: {
+            id: peer.chat.id,
+            cwd: peer.chat.dir,
+            turns: [],
+            status: { type: "idle" },
+          },
+        },
+      });
+    peer.receive({
+      id: lost,
+      result: { turn: { id: "B1", status: "inProgress" } },
+    });
+    await tick();
+    assert.equal(run.parts[1].status, "执行中");
+    assert.equal(peer.team, undefined);
+    complete(peer);
+    await tick();
+    assert.equal(run.parts[1].status, "已完成");
+    assert.equal(run.parts[1].answer, "result-B");
+    assert.equal(run.phase, "未汇总");
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 2);
+  } finally {
+    window.setTimeout = old;
+    window.clearTimeout = clear;
+  }
+});
+
+test("a waiting approval survives a long silent interval and only its own final receipt settles it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1800000000000 });
+  const a = account();
+  prepare(a);
+  const active = confirmedHistory();
+  active.thread.status.type = "active";
+  active.thread.turns[0].status = "inProgress";
+  const calls = replyOn(
+    a,
+    (p) =>
+      ({
+        "turn/start": { turn: { id: "t1", status: "inProgress" } },
+        "thread/read": active,
+        "thread/list": { data: [] },
+      })[p.method],
+  );
+  await a.send();
+  a.receive({
+    method: "item/commandExecution/requestApproval",
+    id: 77,
+    params: { threadId: "thread", turnId: "t1", command: "echo ok" },
+  });
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(60000);
+    await tick();
+  }
+  assert.equal(a.approval.length, 1);
+  assert.equal(a.turn, "t1");
+  assert.equal(
+    calls.filter((p) => p.method === "turn/interrupt" || p.id === 77).length,
+    0,
+  );
+  assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+  notify(a, "turn/completed", { turn: { id: "t1", status: "interrupted" } });
+  assert.ok(!a.busy && !a.approval.length);
+});
+test("a background writer rotates only after the idle grace period, never during a draft check", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1800000000000 });
+  const { ownerHash } = await import("../src/profiles.ts");
+  const a = account("a"),
+    events = mockLive(a);
+  a.profile.ownerHash = await ownerHash(a.profile, a.email);
+  await a.send();
+  await tick();
+  t.mock.timers.tick(119999);
+  assert.equal(await a.releaseIdleWriter(), false);
+  a.chat.pendingCheck = {};
+  t.mock.timers.tick(5);
+  assert.equal(await a.releaseIdleWriter(), false);
+  a.chat.pendingCheck = undefined;
+  assert.equal(await a.releaseIdleWriter(), true);
+  assert.equal(await a.releaseIdleWriter(), false);
+  assert.equal(events.filter(([m]) => m === "disconnect").length, 1);
+});

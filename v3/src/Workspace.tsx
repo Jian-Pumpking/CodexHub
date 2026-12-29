@@ -549,6 +549,15 @@ export function Workspace({
           </div>
         </div>
       )}
+      {a.turnNotice && a.turn && a.ready && (
+        <div className="targetWarning" role="status">
+          <div>
+            <strong>正在核对原任务 · {a.turn.slice(-6)}</strong>
+            <span>{a.turnNotice}</span>
+          </div>
+          <button onClick={() => void a.verifyRunning()}>核对状态</button>
+        </div>
+      )}
       {c.pendingCheck && a.ready && !a.failedOpen && !c.otherWindow && (
         <div className="targetWarning" role="alert">
           <div>

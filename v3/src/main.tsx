@@ -338,7 +338,7 @@ function watchQuotaResets() {
   };
 }
 
-// Leave both Codex processes alive. Only idle UI resources may be released.
+// A background Hub must not hold an idle CLI writer indefinitely.
 function watchIdle() {
   let idle = false,
     lastActivity = Date.now();
@@ -354,7 +354,11 @@ function watchIdle() {
   const poll = () => {
     if (Date.now() - lastActivity < 120000) return;
     const clients = [...accounts.values()];
-    for (const client of clients) client.releaseIdle();
+    for (const client of clients) {
+      client.releaseIdle();
+      if (!document.hasFocus() || document.hidden)
+        void client.releaseIdleWriter();
+    }
     if (!document.hasFocus() || document.hidden)
       setMode(
         !clients.some((client) => client.occupied || client.approval.length),
@@ -988,7 +992,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 24</span>
+        <span className="alpha">Alpha 25</span>
         <div className="grow" />
         <button
           className="teamButton"

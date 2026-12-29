@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.24";
+export const hubVersion = "3.0.0-alpha.25";
 type Fields = {
   method?: string;
   request?: number;
@@ -96,6 +96,7 @@ const events = [
   "turn_conflict",
   "reviewed",
   "accepted",
+  "reconciled",
   "after",
   "after_related",
   "refresh",

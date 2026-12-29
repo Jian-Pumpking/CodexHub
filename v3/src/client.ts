@@ -9,7 +9,7 @@ import {
   type HistoryBoundary,
   type SavedDraft,
 } from "./drafts.ts";
-import { Usage, explain, quotaMessage } from "./usage.ts";
+import { Usage, explain, quotaMessage, writerConflict } from "./usage.ts";
 import { activity, TurnMonitor, outcomes, type Counts } from "./monitor.ts";
 import { Journal } from "./journal.ts";
 import { failureType, zeroUsage, parseAccountUsage } from "./statistics.ts";
@@ -220,7 +220,63 @@ function candidateTurn(
     return last;
 }
 
+type TurnObserver = (
+  status: string,
+  task?: TurnMonitor,
+  answer?: string,
+) => void;
+function terminalText(turn: Packet) {
+  if (!Array.isArray(turn?.items)) return "";
+  for (let i = turn.items.length - 1; i >= 0; i--) {
+    const item = turn.items[i];
+    if (
+      item?.type === "agentMessage" &&
+      item.phase !== "commentary" &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    )
+      return item.text;
+  }
+  return "";
+}
+// Merge final snapshots only into this turn. Never use an item ID from a
+// previous turn to replace text, and never promote commentary to a reply.
+function mergeTerminal(c: Conversation, start: number, turn: Packet) {
+  if (!Array.isArray(turn.items)) return;
+  const tail = c.messages.slice(start + 1);
+  const seen = new Set<Message>();
+  for (const item of turn.items) {
+    if (
+      item?.type !== "agentMessage" ||
+      typeof item.text !== "string" ||
+      !item.text.trim()
+    )
+      continue;
+    const commentary = item.phase === "commentary";
+    const match = tail.find(
+      (m) =>
+        m.role === "assistant" &&
+        !seen.has(m) &&
+        ((item.id && m.id === item.id) ||
+          ((!item.id || !m.id) &&
+            !!m.commentary === commentary &&
+            (m.text === item.text ||
+              (m.streaming && item.text.startsWith(m.text))))),
+    );
+    if (match) {
+      match.streaming = false;
+      match.text = item.text;
+      match.commentary = commentary;
+      seen.add(match);
+    } else if (!commentary) {
+      c.messages.push({ role: "assistant", text: item.text, id: item.id });
+    }
+  }
+}
+
 type SubmissionCheck = {
+  recheck?: boolean;
+  notify?: TurnObserver;
   trace?: string;
   candidate?: string;
   conflict?: boolean;
@@ -361,10 +417,31 @@ export type TeamSeat = {
   valid: () => boolean;
   detached?: boolean;
   interrupted?: boolean;
+  settled?: boolean;
+  onUncertain?: () => void;
+  notify?: TurnObserver;
   answer?: { turnId: string; text: string };
 };
 
 export const accounts = new Map<string, Account>();
+// Only signal a verified writer conflict. No prompt, credentials or project
+// path crosses windows, and the requesting window never retries a submission.
+let handoff: BroadcastChannel | undefined;
+if (
+  typeof document !== "undefined" &&
+  typeof BroadcastChannel !== "undefined"
+) {
+  try {
+    handoff = new BroadcastChannel("codex-hub-idle-writer");
+  } catch {
+    /* Idle release and manual disconnect remain available. */
+  }
+}
+if (handoff)
+  handoff.onmessage = ({ data }) => {
+    if (typeof data !== "string") return;
+    for (const a of accounts.values()) void a.releaseIdleWriter(data);
+  };
 export const listening = listen<{ key: string; epoch: string; msg: Packet }>(
   "codex",
   ({ payload: p }) => {
@@ -490,6 +567,50 @@ export class Account {
   // The app-server keeps an exclusive writer even for idle loaded threads.
   // Rotate only this idle account when handing it off or changing its sandbox.
   private loaded = new Map<string, boolean>();
+  private idleSince = 0;
+  private get unresolved() {
+    return (
+      !!this.submitted ||
+      !!this.dispatchPending ||
+      [this.chat, ...this.cache.values()].some(
+        (c) =>
+          c.pendingCheck ||
+          c.deferredChecks.length ||
+          c.lease ||
+          c.releaseWriter ||
+          (this.loaded.has(c.id) && c.historyActive),
+      )
+    );
+  }
+  async releaseIdleWriter(ticket?: string) {
+    const owner = this.profile.ownerHash;
+    if (
+      !owner ||
+      !this.loaded.size ||
+      !this.ready ||
+      this.occupied ||
+      this.turn ||
+      this.approval.length ||
+      this.unresolved ||
+      this.lateRequests.size > 0 ||
+      this.nativeOpening ||
+      this.nativeAction ||
+      this.applyingDraftSettings ||
+      this.hideHistory ||
+      this.removedElsewhere ||
+      this.failedOpen ||
+      this.quotaChecking ||
+      this.verifyingIdentity
+    )
+      return false;
+    if (ticket !== undefined) {
+      const thread = changedThread(owner, ticket);
+      if (!thread || !this.loaded.has(thread)) return false;
+    } else if (Date.now() - this.idleSince < 120000) return false;
+    for (const c of new Set([this.chat, ...this.cache.values()]))
+      if (this.loaded.has(c.id)) c.requireSync();
+    return this.connect(true);
+  }
   private restarting = false;
   nativeLaunch: "window" | "skydive" | null = null;
   get nativeOpening() {
@@ -611,6 +732,8 @@ export class Account {
     if (this.team) return "协作期间请在当前工作区处理任务";
     if (this.nativeOpening || this.nativeAction) return "正在处理原生窗口";
     if (this.busy && !this.turn) return "正在准备或核对任务";
+    if (!this.busy && this.loaded.size && this.unresolved)
+      return "请先核对待确认的任务";
     return "";
   }
   get nativeThreadBlock() {
@@ -1369,6 +1492,8 @@ export class Account {
     }
   }
   close(reason = "") {
+    const notify = this.turnWatch?.notify;
+    this.stopWatch();
     if (this.team) this.team.detached = true;
     const epoch = this.epoch;
     for (const c of new Set([this.chat, ...this.cache.values()])) {
@@ -1398,6 +1523,7 @@ export class Account {
       if ((this.turn || !this.turnError) && !this.chat.pendingCheck) {
         this.chat.pendingCheck = {
           turnId: this.turn || undefined,
+          notify,
           dir: this.chat.dir,
           boundary: this.chat.boundary,
           submittedAt: this.submittedAt,
@@ -1470,6 +1596,7 @@ export class Account {
   async connect(restart = false) {
     if (
       this.busy ||
+      (restart && this.unresolved) ||
       this.removedElsewhere ||
       this.bindingConflict ||
       this.ready !== restart ||
@@ -2029,14 +2156,18 @@ export class Account {
     )
       return;
     state.checking = true;
+    state.recheck = false;
     state.idle = false;
     state.note = "正在核对原会话的任务状态…";
     changed();
     try {
-      const { thread } = await this.rpc("thread/read", {
+      const read = await this.rpc("thread/read", {
         threadId: c.id,
         includeTurns: true,
       });
+      const { thread } = read;
+      if (state.recheck) return;
+      if (read.turnsBackwardsCursor || read.itemsBackwardsCursor) throw Error();
       if (
         this.epoch !== epoch ||
         c.pendingCheck !== state ||
@@ -2181,6 +2312,20 @@ export class Account {
             );
           }
           this.applyHistory(entry, thread);
+          if (
+            known &&
+            state.notify &&
+            !state.invalidReceipt &&
+            !state.conflict &&
+            Object.hasOwn(outcomes, known.status)
+          ) {
+            state.notify(
+              known.status,
+              c.task?.id === known.id ? c.task : undefined,
+              terminalText(known),
+            );
+            state.notify = undefined;
+          }
           if (completed && state.returned && c.draft === state.text)
             c.draft = "";
           else if (!completed && !c.draft) {
@@ -2221,6 +2366,16 @@ export class Account {
       state.note = "核对失败，仍暂停发送。请稍后重试。";
     } finally {
       state.checking = false;
+      if (
+        state.recheck &&
+        this.epoch === epoch &&
+        this.chat === c &&
+        c.pendingCheck === state &&
+        !this.turn
+      ) {
+        state.idle = false;
+        void this.checkSubmission();
+      }
       changed();
     }
   }
@@ -2429,6 +2584,11 @@ export class Account {
       this.loaded.has(c.id) &&
       this.loaded.get(c.id) !== c.writable
     ) {
+      if (this.unresolved) {
+        c.sendError = "请先核对该账号的其他任务，再切换会话权限。草稿已保留。";
+        changed();
+        return;
+      }
       if (!(await this.connect(true))) {
         this.trace.record(
           "send_failed",
@@ -2583,8 +2743,10 @@ export class Account {
           id &&
           (r.sandbox?.type === "readOnly" ||
             r.sandbox?.type === "workspaceWrite")
-        )
+        ) {
           this.loaded.set(id, r.sandbox.type === "workspaceWrite");
+          this.idleSince = Date.now();
+        }
         if (c.writable && r.sandbox?.type === "readOnly")
           throw Error(
             "Codex 只授予了只读权限，未发送提问。请检查 Windows 沙箱和项目权限，或切换为只读。",
@@ -2600,8 +2762,10 @@ export class Account {
           (method === "thread/fork" && id === original)
         )
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
-        if (method === "thread/resume" && hasRunningTurn(r.thread))
+        if (method === "thread/resume" && hasRunningTurn(r.thread)) {
+          c.historyActive = true;
           throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
+        }
         // A verified new thread is already allocated. Preserve its ID even
         // if sending the first turn must wait for a quota refresh.
         if (blocked() && method === "thread/resume")
@@ -2862,6 +3026,7 @@ export class Account {
       ) {
         c.pendingCheck = {
           trace,
+          notify: seat?.notify,
           dir: c.dir,
           boundary: c.boundary,
           priorIds: new Set(c.previousTurns),
@@ -2900,6 +3065,16 @@ export class Account {
         const failure = explain(e);
         if (failure.quota) this.usage.exhaust();
         c.sendError = failure.message;
+        if (
+          method === "thread/resume" &&
+          !pending &&
+          original &&
+          this.profile.ownerHash &&
+          writerConflict(String((e as Packet)?.message ?? e))
+        ) {
+          c.requireSync();
+          handoff?.postMessage(threadKey(this.profile.ownerHash, original));
+        }
         if (!this.turn) {
           this.submitted = undefined;
           this.checkDeferred(c);
@@ -2915,8 +3090,152 @@ export class Account {
       changed();
     }
   }
+  // Only a checked turn ID can settle a run. Silence, idle notifications and
+  // interrupt acknowledgements are hints to read history, never outcomes.
+  private lastProgress = 0;
+  private turnWatch?: {
+    epoch: string;
+    owner?: string;
+    chat: Conversation;
+    dir: string;
+    thread: string;
+    task: TurnMonitor;
+    due: number;
+    timer?: number;
+    reading: boolean;
+    again: boolean;
+    failures: number;
+    notify?: TurnObserver;
+  };
+  turnNotice = "";
+  private stopWatch() {
+    this.turnNotice = "";
+    clearTimeout(this.turnWatch?.timer);
+    this.turnWatch = undefined;
+  }
+  private scheduleRead(delay = 45000) {
+    const w = this.turnWatch;
+    if (!w) return;
+    if (w.reading) {
+      if (delay < 45000) w.again = true;
+      return;
+    }
+    const due = Date.now() + delay;
+    if (w.timer !== undefined && w.due <= due) return;
+    clearTimeout(w.timer);
+    w.due = due;
+    w.timer = window.setTimeout(() => {
+      if (this.turnWatch !== w) return;
+      w.timer = undefined;
+      if (
+        delay === 45000 &&
+        Date.now() - this.lastProgress < 45000 &&
+        !w.failures
+      ) {
+        this.scheduleRead();
+        return;
+      }
+      void this.verifyRunning();
+    }, delay);
+    (w.timer as unknown as { unref?: () => void }).unref?.();
+  }
+  async verifyRunning() {
+    const w = this.turnWatch;
+    if (!w || w.reading) return;
+    const c = w.chat;
+    const current = () =>
+      this.turnWatch === w &&
+      this.ready &&
+      this.busy &&
+      this.epoch === w.epoch &&
+      accounts.get(this.key) === this &&
+      this.profile.ownerHash === w.owner &&
+      !this.hideHistory &&
+      this.chat === c &&
+      c.id === w.thread &&
+      sameProject(c.dir, w.dir) &&
+      this.turn === w.task.id &&
+      c.task === w.task &&
+      !c.pendingCheck &&
+      !c.otherWindow &&
+      !!this.submitted;
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    if (!current()) return;
+    w.reading = true;
+    try {
+      const result = await this.rpc("thread/read", {
+        threadId: w.thread,
+        includeTurns: true,
+      });
+      if (!current()) return;
+      const thread = result?.thread;
+      if (
+        thread?.id !== w.thread ||
+        !thread.cwd ||
+        !sameProject(thread.cwd, w.dir) ||
+        !Array.isArray(thread.turns) ||
+        result.turnsBackwardsCursor ||
+        result.itemsBackwardsCursor
+      )
+        throw Error();
+      const last = thread.turns.at(-1);
+      if (
+        last?.id !== w.task.id ||
+        thread.turns.filter((t: Packet) => t?.id === w.task.id).length !== 1
+      )
+        throw Error();
+      if (last.status === "inProgress") {
+        w.failures = 0;
+        this.turnNotice = "";
+        if (this.doing === "正在核对任务状态") this.doing = "任务仍在运行";
+        return;
+      }
+      if (
+        !["idle", "notLoaded"].includes(thread.status?.type) ||
+        hasRunningTurn(thread) ||
+        !Object.hasOwn(outcomes, last.status) ||
+        !fullHistory(thread) ||
+        (c.boundary &&
+          (thread.turns.length !== c.boundary.count + 1 ||
+            (c.boundary.count > 0 &&
+              thread.turns.at(-2)?.id !== c.boundary.last)))
+      )
+        throw Error();
+      // Do not infer a completed write from a different prompt or a stale page.
+      const input = last.items.find((i: Packet) => i.type === "userMessage");
+      if (input && promptText(input) !== this.submitted?.text) throw Error();
+      this.trace.record("reconciled", {
+        threadId: w.thread,
+        turnId: w.task.id,
+        status: last.status,
+      });
+      this.finish(last);
+    } catch {
+      if (!current()) return;
+      w.failures++;
+      this.doing = "正在核对任务状态";
+      this.turnNotice = "尚未确认任务已结束，已保留当前任务，请勿重复发送。";
+      if (w.failures >= 2) this.team?.onUncertain?.();
+    } finally {
+      w.reading = false;
+      if (current()) {
+        const again = w.again;
+        w.again = false;
+        this.scheduleRead(
+          again
+            ? 1500
+            : w.failures
+              ? Math.min(60000, w.failures * 15000)
+              : 45000,
+        );
+      }
+      changed();
+    }
+  }
   private beginTurn(id: string, review?: SubmissionCheck) {
     if (!id || this.turn || !this.submitted) return;
+    const notify = this.chat.pendingCheck?.notify;
     this.chat.pendingCheck = review;
     this.turn = id;
     this.trace.record("accepted", { afterId: this.chat.id, turnId: id });
@@ -2932,6 +3251,23 @@ export class Account {
     task.model = this.chat.model || this.chat.savedModel;
     task.record(this.doing);
     this.chat.task = task;
+    this.stopWatch();
+    this.lastProgress = Date.now();
+    this.turnWatch = {
+      epoch: this.epoch,
+      owner: this.profile.ownerHash,
+      chat: this.chat,
+      dir: this.chat.dir,
+      thread: this.chat.id,
+      task,
+      reading: false,
+      due: 0,
+      again: false,
+      failures: 0,
+      notify,
+    };
+    notify?.("inProgress", task);
+    this.scheduleRead();
     this.saveDrafts();
     this.discardEarly(id);
   }
@@ -2949,6 +3285,10 @@ export class Account {
   private finish(turn: Packet) {
     const c = this.chat;
     this.beginTurn(turn.id);
+    if (this.turn !== turn.id || !this.submitted) return;
+    const observer = this.turnWatch?.notify;
+    this.stopWatch();
+    if (this.error.startsWith("停止任务失败。")) this.error = "";
     this.trace.record("after", {
       beforeId: c.lastSend?.original,
       afterId: c.id,
@@ -2978,43 +3318,36 @@ export class Account {
       ? c.messages.indexOf(this.submitted)
       : undefined;
     if (
-      this.team?.chat === c &&
-      c.lastSend?.turnId === turn.id &&
       turn.status === "completed" &&
       c.tailStart !== undefined &&
       c.tailStart >= 0
     ) {
-      const lastReply = c.messages
-        .slice(c.tailStart + 1)
-        .reverse()
-        .find(
-          (m) =>
-            m.role === "assistant" &&
-            !m.streaming &&
-            !m.commentary &&
-            m.text?.trim(),
-        );
-      const finalItem = Array.isArray(turn.items)
-        ? turn.items
-            .slice()
-            .reverse()
-            .find(
-              (item: Packet) =>
-                item?.type === "agentMessage" &&
-                item.phase !== "commentary" &&
-                typeof item.text === "string" &&
-                item.text.trim(),
-            )
-        : undefined;
-      this.team.answer = {
-        turnId: turn.id,
-        text: (finalItem?.text ?? lastReply?.text ?? "").trim(),
-      };
-    }
+      mergeTerminal(c, c.tailStart, turn);
+      if (
+        (observer || this.team?.chat === c) &&
+        c.lastSend?.turnId === turn.id
+      ) {
+        const lastReply = c.messages
+          .slice(c.tailStart + 1)
+          .reverse()
+          .find(
+            (m) =>
+              m.role === "assistant" &&
+              !m.streaming &&
+              !m.commentary &&
+              m.text?.trim(),
+          );
+        const answer = (terminalText(turn) || lastReply?.text || "").trim();
+        if (this.team?.chat === c)
+          this.team.answer = { turnId: turn.id, text: answer };
+        observer?.(turn.status, c.task, answer);
+      }
+    } else observer?.(turn.status, c.task);
     for (const m of c.messages) m.streaming = false;
     this.submitted = this.turnError = undefined;
     this.turn = this.doing = "";
     this.busy = false;
+    this.idleSince = Date.now();
     this.clearApprovals();
     this.checkDeferred(c);
     if (c.boundary) c.boundary = { count: c.boundary.count + 1, last: turn.id };
@@ -3032,6 +3365,8 @@ export class Account {
   async stop() {
     if (!this.turn) return;
     if (this.team) this.team.interrupted = true;
+    this.team?.onUncertain?.();
+    this.scheduleRead(1500);
     const epoch = this.epoch,
       turn = this.turn;
     try {
@@ -3042,6 +3377,7 @@ export class Account {
     } catch (e) {
       if (this.epoch !== epoch || this.turn !== turn) return;
       this.error = "停止任务失败。" + explain(e).message;
+      this.scheduleRead(500);
       changed();
     }
   }
@@ -3332,7 +3668,17 @@ export class Account {
       )
         other.requireSync();
     }
+    if (
+      p.threadId === c.id &&
+      this.turn &&
+      m.method === "thread/status/changed" &&
+      ["idle", "notLoaded"].includes(p.status?.type)
+    ) {
+      this.scheduleRead(1200);
+      return;
+    }
     if (m.method === "thread/closed" && p.threadId) {
+      if (p.threadId === c.id && this.turn) this.scheduleRead(500);
       this.loaded.delete(p.threadId);
       const closed = this.cache.get(p.threadId);
       if (closed) {
@@ -3426,10 +3772,11 @@ export class Account {
       this.holdEarly(m);
       if (
         c.pendingCheck &&
-        !c.pendingCheck.checking &&
         (m.method === "turn/started" || m.method === "turn/completed")
-      )
-        void this.checkSubmission();
+      ) {
+        if (!c.pendingCheck.checking) void this.checkSubmission();
+        else if (m.method === "turn/completed") c.pendingCheck.recheck = true;
+      }
       return;
     }
     if (m.method === "thread/tokenUsage/updated") {
@@ -3459,6 +3806,8 @@ export class Account {
       turn !== this.turn
     )
       return;
+    if (m.method?.startsWith("item/") || m.method === "turn/plan/updated")
+      this.lastProgress = Date.now();
     switch (m.method) {
       case "error":
         if (p.willRetry) {
@@ -3466,6 +3815,7 @@ export class Account {
           if (this.turn) c.task?.record(this.doing);
         } else {
           this.turnError = p.error;
+          this.scheduleRead(1500);
           if (explain(p.error).quota) this.usage.exhaust();
         }
         break;

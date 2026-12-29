@@ -46,6 +46,94 @@ async function review(page) {
 
 module.exports = async function recoveryChecks(check) {
   await check(
+    "confirmed history releases a stalled writer without repeating its turn",
+    async ({ page, enterPage, another }) => {
+      await enterPage(page);
+      const other = await another();
+      await openThread(page);
+      await openThread(other);
+      await send(page, "no terminal");
+      await page.waitForSelector('button[title="停止"]:enabled');
+      await other.getByText(/另一窗口正在处理此会话/).waitFor();
+      await page.fill("textarea", "next draft");
+      await page.evaluate(() => {
+        window.readTail = {
+          id: "t1",
+          status: "completed",
+          items: [
+            {
+              type: "userMessage",
+              content: [{ type: "text", text: "no terminal" }],
+            },
+            {
+              type: "agentMessage",
+              id: "answer",
+              text: "recovered from exact history",
+            },
+          ],
+        };
+        window.notify("a", "thread/status/changed", {
+          threadId: "older",
+          status: { type: "idle" },
+        });
+      });
+      await page
+        .locator(".log")
+        .getByText("recovered from exact history")
+        .waitFor();
+      await other.waitForFunction(
+        () => !document.querySelector(".targetWarning"),
+      );
+      assert.equal(await page.inputValue("textarea"), "next draft");
+      assert.deepEqual(await sent(page), ["older"]);
+      assert.deepEqual(await sent(other), []);
+      await other.close();
+    },
+  );
+  await check(
+    "writer conflict signals only the idle owner and never resends automatically",
+    async ({ page, enterPage, another }) => {
+      await enterPage(page);
+      const other = await another();
+      await openThread(page);
+      await openThread(other);
+      await send(page, "previous");
+      await page.waitForSelector('button[title="停止"]:enabled');
+      await complete(page, 1);
+      await other.waitForFunction(
+        () => !document.querySelector(".targetWarning"),
+      );
+      await page.fill("textarea", "owner draft");
+      await other.evaluate(() => {
+        const orig = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+          if (cmd === "packet" && args.data.method === "thread/resume") {
+            window.dispatch(args.key, {
+              id: args.data.id,
+              error: {
+                code: -32600,
+                message: "thread older already has an active writer",
+              },
+            });
+            return;
+          }
+          return orig(cmd, args);
+        };
+      });
+      await send(other, "second window");
+      await other.getByText(/另一个窗口正在使用此会话/).waitFor();
+      await page.waitForFunction(
+        () =>
+          window.calls.filter((p) => p.method === "initialize").length === 2,
+      );
+      assert.equal(await page.inputValue("textarea"), "owner draft");
+      assert.equal(await other.inputValue("textarea"), "second window");
+      assert.deepEqual(await sent(other), []);
+      assert.deepEqual(await sent(page), ["older"]);
+      await other.close();
+    },
+  );
+  await check(
     "Skydive routing, user cancellation, failure and isolated desktop fallback",
     async ({ page, click, enterPage }) => {
       await enterPage(page);

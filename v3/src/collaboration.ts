@@ -165,6 +165,22 @@ export class TeamRun {
   cancelled = false;
   private owners: string[];
   private jobs: Assignment[] = [];
+  private disrupted = false;
+  private release({ account: a, seat, previous }: Assignment) {
+    if (a.team !== seat) return;
+    if (seat.chat.writable) seat.chat.writable = seat.chat.attached = false;
+    if (a.chat === seat.chat && !seat.chat.id && !seat.chat.pendingCheck)
+      a.chat = previous;
+    a.team = undefined;
+  }
+  // Only release a settled partner. The executing account retains its own
+  // submission, writer lease and stop controls until its outcome is verified.
+  private releaseFinished() {
+    this.disrupted = true;
+    for (const job of this.jobs) {
+      if (!job.account.busy && job.seat.settled) this.release(job);
+    }
+  }
   constructor(spec: TeamSpec) {
     this.spec = { ...spec };
     this.parts = plan(spec.goal, spec.mode).map(part);
@@ -186,6 +202,7 @@ export class TeamRun {
     return (
       this.visible &&
       !this.cancelled &&
+      !this.disrupted &&
       this.jobs.every(
         ({ account: a, seat }) =>
           a.team === seat &&
@@ -202,6 +219,7 @@ export class TeamRun {
   stop() {
     if (!this.active || this.cancelled) return;
     this.cancelled = true;
+    this.releaseFinished();
     for (const { account: a, seat } of this.jobs)
       if (
         a.team === seat &&
@@ -224,6 +242,7 @@ export class TeamRun {
     const seat: TeamSeat = {
       chat,
       label: index ? "协作账号" : "主账号",
+      onUncertain: () => this.releaseFinished(),
       valid: () =>
         this.intact() &&
         chat.dir === folder &&
@@ -244,6 +263,23 @@ export class TeamRun {
     const c = seat.chat,
       before = c.lastSend;
     p.status = "正在提交";
+    seat.settled = false;
+    // A late matching receipt can repair this row, never restart orchestration.
+    seat.notify = (status, task, answer) => {
+      if (!this.visible) return;
+      if (task) p.task = task;
+      p.thread = c.id;
+      p.status =
+        status === "inProgress"
+          ? "执行中"
+          : status === "completed"
+            ? "已完成"
+            : status === "interrupted"
+              ? "已停止"
+              : "未完成";
+      p.error = status === "failed" ? "任务失败，请核对原会话。" : undefined;
+      if (status === "completed" && answer) p.answer = answer;
+    };
     try {
       await a.sendTeam(seat, prompt);
       const sent = c.lastSend,
@@ -314,6 +350,15 @@ export class TeamRun {
           a.error ||
           String(e instanceof Error ? e.message : "未能执行任务");
     } finally {
+      seat.settled = true;
+      if (
+        this.disrupted ||
+        this.cancelled ||
+        seat.detached ||
+        seat.interrupted ||
+        !p.answer
+      )
+        this.releaseFinished();
       if (!c.pendingCheck && c.draft === prompt) {
         c.draft = "";
         a.saveDrafts();
@@ -386,13 +431,7 @@ export class TeamRun {
     } catch {
       this.problem = "协作准备失败，请检查目录及账号状态。";
     } finally {
-      for (const { account: a, seat, previous } of this.jobs) {
-        if (a.team !== seat) continue;
-        if (seat.chat.writable) seat.chat.writable = seat.chat.attached = false;
-        if (a.chat === seat.chat && !seat.chat.id && !seat.chat.pendingCheck)
-          a.chat = previous;
-        a.team = undefined;
-      }
+      for (const job of this.jobs) this.release(job);
       this.phase = this.cancelled
         ? "已停止"
         : this.summary.answer

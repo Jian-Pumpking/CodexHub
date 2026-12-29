@@ -58,6 +58,8 @@ type Snapshot = {
 export const quotaMessage =
   "当前账号额度已用完，请切换账号或在额度恢复后刷新。";
 
+export const writerConflict = (message: string) =>
+  /already has an active writer|thread.*writer lock/i.test(message);
 export function explain(error: unknown) {
   const obj = error as {
     message?: string;
@@ -83,9 +85,9 @@ export function explain(error: unknown) {
   )
     return { quota: true, message: quotaMessage };
   let message: string;
-  if (/already has an active writer|thread.*writer lock/i.test(key))
+  if (writerConflict(key))
     message =
-      "另一个窗口正在使用此会话。请先结束该窗口中的任务并退出占用会话的客户端，再刷新后重试。草稿已保留。";
+      "另一个窗口正在使用此会话。请稍后刷新原会话，核对历史后再发送。若仍被占用，请确认任务结束后断开原窗口的账号或退出占用的原生客户端。草稿已保留。";
   else if (/no rollout found for thread|thread not found/i.test(key))
     message = "未找到可恢复的会话记录，请刷新历史并核对当前账号。草稿已保留。";
   else if (/spendLimitExceeded|sessionBudgetExceeded|spend limit/i.test(key))
