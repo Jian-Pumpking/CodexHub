@@ -215,6 +215,74 @@ fn active_home(pool: &Pool, key: &str, epoch: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "请先连接当前账号。".to_string())
 }
 
+// The registered Windows application chooses the desktop's current account.
+// Never activate that global entry for an isolated CODEX_HOME.
+fn skydive_isolated(home: &Path, primary: &Path) -> bool {
+    !same(home, primary)
+}
+
+#[cfg(windows)]
+fn activate_skydive() -> Result<(), String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::{
+        System::Com::{
+            CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
+        },
+        UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, AO_NONE},
+    };
+    // COM is initialized and uninitialized on the same blocking worker.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|_| "Windows 应用激活服务初始化失败。".to_string())?;
+        let result = (|| -> windows::core::Result<u32> {
+            let manager: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            let _ = CoAllowSetForegroundWindow(&manager, None);
+            manager.ActivateApplication(
+                w!("OpenAI.Codex_2p2nqsd0c76g0!Skydive"),
+                PCWSTR::null(),
+                AO_NONE,
+            )
+        })();
+        CoUninitialize();
+        result.map(|_| ()).map_err(|e| {
+            format!(
+                "Windows 未能激活 Skydive（0x{:08X}）。请检查官方 ChatGPT 更新，或从侧栏底部打开。",
+                e.code().0 as u32
+            )
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn open_skydive(
+    pool: State<'_, Pool>,
+    key: String,
+    epoch: String,
+) -> Result<&'static str, String> {
+    let home = active_home(&pool, &key, &epoch)?;
+    if !home.is_dir() {
+        return Err("当前账号目录不可用。".into());
+    }
+    if skydive_isolated(&home, &auth::resolve("~/.codex")?) {
+        return Ok("isolated");
+    }
+    #[cfg(windows)]
+    {
+        // Timing out cannot revoke a request already delivered to Windows.
+        let launch = tauri::async_runtime::spawn_blocking(activate_skydive);
+        tokio::time::timeout(Duration::from_secs(12), launch)
+            .await
+            .map_err(|_| "Skydive 启动超时，Windows 仍可能打开窗口。请先查看任务栏。")?
+            .map_err(|_| "无法确认 Skydive 启动状态，请查看任务栏。")??;
+        Ok("activated")
+    }
+    #[cfg(not(windows))]
+    Err("请在官方桌面端打开 Skydive。".into())
+}
+
 #[tauri::command]
 pub fn open_native(
     pool: State<Pool>,
@@ -222,7 +290,7 @@ pub fn open_native(
     key: String,
     epoch: String,
     thread_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     let home = active_home(&pool, &key, &epoch)?;
     let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("无法识别 Windows 应用目录。")?);
     if !home.is_dir() || !local.is_absolute() {
@@ -244,7 +312,7 @@ pub fn open_native(
     if existing && thread_id.is_none() {
         let item = entries.get_mut(&key).unwrap();
         if same(&item.home, &home) && window_action(&mut item.child, false) {
-            return Ok(());
+            return Ok("focused");
         }
         return Err("原生进程已启动，请在任务栏切换到对应窗口。".into());
     }
@@ -254,7 +322,7 @@ pub fn open_native(
     if !existing {
         entries.insert(key, Instance { child, home });
     }
-    Ok(())
+    Ok("requested")
 }
 
 #[cfg(test)]
@@ -291,6 +359,13 @@ mod tests {
             a.join("CodexProfiles/Hub3").join(ID).join("web-data")
         );
         assert!(web_data(&a, &third, &a, &b, "../../anything").is_err());
+    }
+    #[test]
+    fn skydive_never_uses_global_activation_for_an_isolated_home() {
+        let primary = env::current_dir().unwrap();
+        assert!(!skydive_isolated(&primary.join("src/.."), &primary));
+        assert!(skydive_isolated(&primary.join("src"), &primary));
+        assert!(skydive_isolated(&env::temp_dir(), &primary));
     }
     #[test]
     fn launch_arguments_only_include_profile_and_valid_thread() {

@@ -194,7 +194,10 @@ function NativeRow({
           </>
         ) : (
           <button
-            disabled={locked || (v.busy && !v.turn)}
+            disabled={!!v.nativeWindowBlock}
+            title={
+              v.nativeWindowBlock || "只启动此账号的原生窗口，返回后将复核会话"
+            }
             onClick={async () => {
               await v.openNative(true);
               refresh();
@@ -204,6 +207,9 @@ function NativeRow({
           </button>
         )}
       </div>
+      {v.nativeHint && !v.nativeIssue && (
+        <small role="status">{v.nativeHint}</small>
+      )}
       {v.nativeIssue && (
         <small className="issue" role="alert">
           {v.nativeIssue}

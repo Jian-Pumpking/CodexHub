@@ -20,6 +20,7 @@ import {
   Cpu,
   GitFork,
   AppWindow,
+  Orbit,
   Copy,
   X,
   FileDiff,
@@ -452,25 +453,39 @@ export function Workspace({
           </button>
         )}
         <button
-          className="nativeButton"
-          disabled={
-            !a.ready ||
-            !!a.failedOpen ||
-            !!c.pendingCheck ||
-            a.nativeOpening ||
-            a.nativeAction ||
-            (a.busy && !a.turn)
-          }
+          className="skydiveButton"
+          aria-label="Skydive"
           title={
-            !a.ready
-              ? "请先连接账号"
-              : a.busy
-                ? "任务进行中，仅打开原生窗口"
-                : "使用当前账号打开原生 Codex 窗口，可在其中使用 Dot"
+            a.nativeWindowBlock ||
+            "打开 Skydive · 请核对官方 ChatGPT 账号和工作区"
+          }
+          disabled={!!a.nativeWindowBlock}
+          onClick={() => void a.openSkydive()}
+        >
+          {a.nativeLaunch === "skydive" ? (
+            <LoaderCircle className="spin" />
+          ) : (
+            <Orbit />
+          )}
+          <span>Skydive</span>
+        </button>
+        <button
+          className="nativeButton"
+          aria-label="原生窗口"
+          disabled={!!a.nativeThreadBlock}
+          title={
+            a.nativeThreadBlock ||
+            (a.busy
+              ? "任务进行中，仅打开原生窗口"
+              : "使用当前账号打开原生 Codex 窗口，可在其中使用 Dot")
           }
           onClick={() => void a.openNative()}
         >
-          {a.nativeOpening ? <LoaderCircle className="spin" /> : <AppWindow />}{" "}
+          {a.nativeLaunch === "window" ? (
+            <LoaderCircle className="spin" />
+          ) : (
+            <AppWindow />
+          )}{" "}
           <span>原生窗口</span>
         </button>
         {!split && !panel && (
@@ -486,10 +501,10 @@ export function Workspace({
         (!a.nativeThread || c.id === a.nativeThread) && (
           <div className="notice" role="status">
             <span>
-              已请求打开原生窗口，请核对账号。
-              {a.nativeThread
-                ? "请勿在两边同时发送，返回后可刷新会话。"
-                : "如需使用 Dot，请在原生窗口操作。"}
+              {a.nativeHint ||
+                (a.nativeThread
+                  ? "已请求打开原生窗口，请核对账号。请勿在两边同时发送，返回后可刷新会话。"
+                  : "已请求打开原生窗口，请核对账号。如需使用 Dot，请在原生窗口操作。")}
             </span>
             {a.nativeThread && (
               <button disabled={a.busy} onClick={() => void a.reloadCurrent()}>
@@ -500,6 +515,7 @@ export function Workspace({
               aria-label="关闭原生窗口提示"
               onClick={() => {
                 a.nativeThread = null;
+                a.nativeHint = "";
                 changed();
               }}
             >
@@ -593,6 +609,16 @@ export function Workspace({
         (a.error || c.sendError) && (
           <div className="error">
             {a.error || c.sendError}
+            {a.ready &&
+              a.error === a.nativeIssue &&
+              a.nativeIssue.includes("Skydive") && (
+                <button
+                  disabled={!!a.nativeWindowBlock}
+                  onClick={() => void a.openSkydiveGuide()}
+                >
+                  从官方窗口进入
+                </button>
+              )}
             {!a.ready && !a.busy && (
               <button onClick={() => void enter(a)}>
                 {a.needsLogin ? "登录账号" : "重新连接"}

@@ -965,7 +965,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 22</span>
+        <span className="alpha">Alpha 23</span>
         <div className="grow" />
         <button
           className="splitSwitch"

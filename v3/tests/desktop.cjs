@@ -90,6 +90,12 @@ async function setup(browser, errors, options = {}) {
           if (args.close) window.ids = [];
           return;
         }
+        if (cmd === "open_skydive") {
+          window.skyRequest = args;
+          if (window.skyError)
+            throw Error("Skydive 启动超时，请先查看任务栏。");
+          return key === "a" ? "activated" : "isolated";
+        }
         if (cmd === "open_native") {
           window.ids = [key];
           window.native = args;
@@ -412,7 +418,7 @@ async function run() {
       await page.locator(".taskLine[data-kind=approval]").count(),
       2,
     );
-    await shot("alpha22-approvals");
+    await shot("alpha23-approvals");
     await page
       .locator(".taskLine[data-kind=approval]")
       .filter({ hasText: "主账号" })
@@ -512,7 +518,7 @@ async function run() {
     await click(".taskButton");
     await page.waitForSelector(".taskLine.failed");
     assert.equal(await page.locator(".taskLine[data-kind]").count(), 3);
-    await shot("alpha22-tasks-dark");
+    await shot("alpha23-tasks-dark");
     await page
       .locator(".filterTabs button")
       .filter({ hasText: "异常" })
@@ -527,7 +533,7 @@ async function run() {
     const today = page.locator('[data-period="today"] b');
     assert.equal(await today.textContent(), "1,800");
     assert.match(await page.locator(".statMetrics").innerText(), /50%/);
-    await shot("alpha22-usage-small");
+    await shot("alpha23-usage-small");
     await page.locator('[aria-label="统计账号"]').selectOption("a");
     assert.equal(await today.textContent(), "1,400");
     await page.locator('[aria-label="统计账号"]').selectOption("b");
@@ -537,7 +543,7 @@ async function run() {
     await page.setViewportSize({ width: 1350, height: 880 });
     await click(".usageButton");
     await page.waitForSelector(".timeCard");
-    await shot("alpha22-usage");
+    await shot("alpha23-usage");
     assert.equal(
       await page.evaluate(
         () =>
@@ -570,7 +576,7 @@ async function run() {
     );
     await page.setViewportSize({ width: 900, height: 640 });
     await page.locator(".remoteUsage").scrollIntoViewIfNeeded();
-    await shot("alpha22-remote");
+    await shot("alpha23-remote");
     await page.setViewportSize({ width: 1350, height: 880 });
     await page
       .locator(".filterTabs button")
@@ -580,7 +586,7 @@ async function run() {
     await page.locator(".heatGrid button").last().focus();
     assert.match(await page.locator(".heatFoot").innerText(), /1,800/);
     await page.locator(".methodNote summary").click();
-    await shot("alpha22-stats-detail");
+    await shot("alpha23-stats-detail");
     const readRows = () =>
       page.evaluate(
         () =>
@@ -1031,7 +1037,7 @@ async function run() {
           );
         }
         await page.screenshot({
-          path: path.join("src-tauri", "target", "alpha22-small-stress.png"),
+          path: path.join("src-tauri", "target", "alpha23-small-stress.png"),
         });
         await target.locator(".paneStop").click();
         assert.deepEqual(

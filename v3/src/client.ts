@@ -18,6 +18,7 @@ import { ownerHash } from "./profiles.ts";
 import {
   threadKey,
   changedThread,
+  claimWriter,
   claimThread,
   observeThread,
   type ThreadLease,
@@ -222,6 +223,8 @@ type SubmissionCheck = {
   trace?: string;
   candidate?: string;
   conflict?: boolean;
+  priorIds?: Set<string>;
+  invalidReceipt?: boolean;
   terminal?: boolean;
   quotaChecked?: string;
   dir: string;
@@ -236,6 +239,14 @@ type SubmissionCheck = {
   note: string;
   text: string;
 };
+
+function hasRunningTurn(thread: Packet) {
+  return (
+    thread?.status?.type === "active" ||
+    (Array.isArray(thread?.turns) &&
+      thread.turns.some((t: Packet) => t?.status === "inProgress"))
+  );
+}
 
 function fullHistory(thread: Packet) {
   return (
@@ -259,6 +270,15 @@ export class Conversation {
   needsHistorySync = false;
   otherWindow = false;
   lease?: ThreadLease;
+  releaseWriter?: () => void;
+  syncRevision = 0;
+  historyActive = false;
+  requireSync() {
+    this.needsHistorySync = true;
+    this.firstTurnUnused = false;
+    this.attached = false;
+    this.syncRevision++;
+  }
   // A verified local allocation, not inferred from an empty history read.
   firstTurnUnused = false;
   tailStatus?: string;
@@ -287,12 +307,7 @@ export class Conversation {
   previousTurns = new Set<string>();
   rememberTurns(turns?: Packet[]) {
     if (!Array.isArray(turns)) return;
-    this.previousTurns = new Set(
-      turns
-        .slice(-64)
-        .map((t) => t?.id)
-        .filter(Boolean),
-    );
+    this.previousTurns = new Set(turns.map((t) => t?.id).filter(Boolean));
   }
   seenTurn(id: string) {
     return (
@@ -460,7 +475,10 @@ export class Account {
   // Rotate only this idle account when handing it off or changing its sandbox.
   private loaded = new Map<string, boolean>();
   private restarting = false;
-  nativeOpening = false;
+  nativeLaunch: "window" | "skydive" | null = null;
+  get nativeOpening() {
+    return !!this.nativeLaunch;
+  }
   nativeAction = false;
   nativeRequested = false;
   nativeIssue = "";
@@ -475,9 +493,10 @@ export class Account {
       return;
     const epoch = this.epoch;
     this.nativeAction = true;
-    this.nativeIssue = "";
+    this.clearNativeFeedback();
     changed();
     try {
+      if (action !== "close") this.invalidateNativeChats();
       await invoke("control_native", { key: this.key, epoch, close });
       if (this.epoch !== epoch || !this.ready) return;
       if (close) this.nativeRequested = false;
@@ -569,52 +588,146 @@ export class Account {
       }
     }
   }
-  async openNative(launchOnly = false) {
+  get nativeWindowBlock() {
+    if (!this.ready) return "请先连接账号";
+    if (this.removedElsewhere || this.bindingConflict) return "请先核对账号";
+    if (this.nativeOpening || this.nativeAction) return "正在处理原生窗口";
+    if (this.busy && !this.turn) return "正在准备或核对任务";
+    return "";
+  }
+  get nativeThreadBlock() {
+    return (
+      this.nativeWindowBlock ||
+      (this.chat.otherWindow
+        ? "另一窗口正在处理此会话，请等任务结束后重试"
+        : this.failedOpen
+          ? "请先重新打开会话"
+          : this.chat.pendingCheck
+            ? "请先核对待确认的任务"
+            : "")
+    );
+  }
+  nativeHint = "";
+  private clearNativeFeedback() {
+    if (this.error === this.nativeIssue) this.error = "";
+    this.nativeIssue = this.nativeHint = "";
+    this.nativeThread = null;
+  }
+  private invalidateNativeChats() {
+    for (const c of new Set([this.chat, ...this.cache.values()])) {
+      // Unloaded entries without a draft are always read anew by open().
+      if (
+        c.id &&
+        (c === this.chat ||
+          c.attached ||
+          c.draft ||
+          c.firstTurnUnused ||
+          c.pendingCheck ||
+          c.writable ||
+          this.loaded.has(c.id))
+      )
+        c.requireSync();
+    }
+  }
+  async openSkydive() {
+    if (this.nativeWindowBlock) return;
     if (
-      !launchOnly &&
-      (this.failedOpen || this.chat.pendingCheck || this.chat.otherWindow)
+      !window.confirm(
+        "Skydive 使用官方 ChatGPT 当前账号和工作区，请先核对身份。独立账号将打开对应原生窗口，需在侧栏进入 Skydive。\n\n启动后可能开始监听并消耗用量。继续打开？",
+      )
     )
       return;
-    if (
-      !this.ready ||
-      this.nativeOpening ||
-      this.nativeAction ||
-      (this.busy && !this.turn)
-    )
-      return;
-    this.nativeIssue = "";
+    await this.launchNative("skydive");
+  }
+  openNative(launchOnly = false) {
+    return this.launchNative(launchOnly ? "home" : "thread");
+  }
+  openSkydiveGuide() {
+    return this.launchNative("guide");
+  }
+  private async launchNative(target: "home" | "thread" | "guide" | "skydive") {
+    const launchOnly = target !== "thread",
+      skydive = target === "skydive";
+    if (launchOnly ? this.nativeWindowBlock : this.nativeThreadBlock) return;
+    this.clearNativeFeedback();
     const c = this.chat,
       threadId = (!launchOnly && !this.busy && c.id) || null;
-    if (
-      !launchOnly &&
-      !this.busy &&
-      this.loaded.size &&
-      !(await this.connect(true))
-    )
+    const event = skydive ? "skydive" : "native_window";
+    const started = Date.now(),
+      trace = crypto.randomUUID();
+    this.trace.record(event, { status: "starting" }, trace);
+    if (!this.busy && this.loaded.size && !(await this.connect(true))) {
+      this.trace.record(event, { status: "blocked" }, trace);
       return;
-    if (!this.ready || this.chat !== c || this.removedElsewhere) return;
+    }
+    if (
+      this.chat !== c ||
+      (launchOnly ? this.nativeWindowBlock : this.nativeThreadBlock)
+    ) {
+      this.trace.record(event, { status: "blocked" }, trace);
+      return;
+    }
     const epoch = this.epoch;
-    this.nativeOpening = true;
+    this.nativeLaunch = skydive ? "skydive" : "window";
+    // A timeout or a short-lived launcher may still have transferred control.
+    this.invalidateNativeChats();
     changed();
     try {
-      await invoke("open_native", { key: this.key, epoch, threadId });
-      if (epoch !== this.epoch) return;
-      if (threadId) {
-        c.needsHistorySync = true;
-        c.firstTurnUnused = false;
-        c.attached = false;
-        c.writable = false;
+      const args = { key: this.key, epoch };
+      let result = skydive ? await invoke<string>("open_skydive", args) : "";
+      if (this.epoch !== epoch || !this.ready || this.removedElsewhere) return;
+      if (skydive && result !== "isolated" && result !== "activated")
+        throw Error("无法确认 Skydive 入口。请从官方 ChatGPT 侧栏打开。");
+      const isolated = result === "isolated";
+      if (!skydive || isolated) {
+        result = await invoke<string>("open_native", { ...args, threadId });
+        if (epoch !== this.epoch) return;
+        this.nativeRequested = true;
       }
-      this.nativeRequested = true;
-      if (!launchOnly) this.nativeThread = threadId ?? "";
+      if (threadId) c.writable = false;
+      const status = isolated
+        ? "isolated"
+        : skydive
+          ? "activated"
+          : result === "focused"
+            ? "focused"
+            : "requested";
+      this.trace.record(
+        event,
+        { status, elapsedMs: Date.now() - started },
+        trace,
+      );
+      this.nativeHint = isolated
+        ? "请在独立窗口核对账号，再点左下角的 Skydive。未切换系统默认账号。"
+        : skydive
+          ? "Windows 已接受 Skydive 请求。请核对官方账号。若未弹出，请从 ChatGPT 侧栏底部进入，或检查应用更新和用量。"
+          : target === "guide"
+            ? "已请求打开官方窗口。核对账号后，请在左下角选择 Skydive。"
+            : status === "focused"
+              ? "已请求切换至原生窗口，请核对账号。"
+              : "";
+      if (target !== "home") this.nativeThread = threadId ?? "";
     } catch (e) {
       if (epoch === this.epoch) {
         this.nativeIssue = explain(e).message;
-        if (!launchOnly) this.error = this.nativeIssue;
+        const code = /0x([0-9a-f]{8})/i.exec(this.nativeIssue)?.[1];
+        this.trace.record(
+          event,
+          {
+            status: this.nativeIssue.includes("超时") ? "timeout" : "error",
+            code: code ? parseInt(code, 16) : undefined,
+            elapsedMs: Date.now() - started,
+          },
+          trace,
+        );
+        if (target !== "home") {
+          this.nativeThread = null;
+          this.error = this.nativeIssue;
+        }
       }
     } finally {
       if (epoch === this.epoch) {
-        this.nativeOpening = false;
+        this.nativeLaunch = null;
         changed();
       }
     }
@@ -1125,6 +1238,10 @@ export class Account {
       for (const row of store.load()) {
         const key = draftSlot(row);
         const c = this.cache.get(key) ?? new Conversation(row.dir);
+        if (c.dir && !sameProject(c.dir, row.dir)) {
+          store.keepCopy(row);
+          continue;
+        }
         if (
           c.pendingCheck ||
           (c === this.chat && this.submitted) ||
@@ -1274,8 +1391,7 @@ export class Account {
     }
     this.checkDeferred(this.chat);
     for (const c of new Set([this.chat, ...this.cache.values()])) {
-      c.lease?.release(true);
-      c.lease = undefined;
+      this.releaseThread(c, true);
     }
     this.epoch = "";
     this.verifyingIdentity = false;
@@ -1296,8 +1412,9 @@ export class Account {
     this.models = [];
     this.modelsLoading = false;
     this.modelsError = "";
-    this.nativeOpening = false;
+    this.nativeLaunch = null;
     this.nativeThread = null;
+    this.nativeHint = "";
     this.status = "离线";
     this.turn = this.doing = "";
     this.clearApprovals();
@@ -1577,6 +1694,8 @@ export class Account {
       if (c === this.chat) continue;
       // open() reloads history. Keep drafts, model choices and failure labels.
       if (c.messages.length) c.messages = [];
+      if (!c.pendingCheck && !c.attached && !c.needsHistorySync)
+        c.previousTurns = new Set();
       c.diff = "";
       if (
         this.cache.size > 32 &&
@@ -1724,13 +1843,33 @@ export class Account {
     changed();
     const epoch = this.epoch;
     try {
-      const { thread } = await this.rpc("thread/read", {
+      const read = await this.rpc("thread/read", {
         threadId: e.id,
         includeTurns: true,
       });
       if (epoch !== this.epoch) return;
+      const thread = read.thread;
       if (!e.id || thread.id !== e.id) throw Error("会话标识不一致");
-      this.applyHistory(e, thread);
+      if (read.turnsBackwardsCursor || read.itemsBackwardsCursor)
+        throw Error("原会话历史尚未读全，已保留原草稿，请刷新后重试。");
+      const existing = this.cache.get(e.id);
+      const transfer = !!(
+        existing?.draft &&
+        existing.dir &&
+        !existing.pendingCheck &&
+        !existing.needsHistorySync &&
+        thread.cwd &&
+        !sameProject(existing.dir, thread.cwd) &&
+        typeof window.confirm === "function" &&
+        window.confirm(
+          "这条会话的项目目录已变化。\n原目录  " +
+            existing.dir +
+            "\n新目录  " +
+            thread.cwd +
+            "\n\n将草稿移到新目录并以只读模式打开？取消会保留原草稿并暂停发送。",
+        )
+      );
+      this.applyHistory(e, thread, transfer);
     } catch (err) {
       this.trace.record("open_failed", {
         threadId: e.id,
@@ -1745,7 +1884,7 @@ export class Account {
       }
     }
   }
-  private applyHistory(e: Entry, thread: Packet) {
+  private applyHistory(e: Entry, thread: Packet, transfer = false) {
     const c = this.cache.get(e.id) || new Conversation(thread.cwd);
     if (
       c.pendingCheck &&
@@ -1755,14 +1894,24 @@ export class Account {
         "原会话目录与提交时不一致，已保留原草稿并暂停发送。请核对项目后重新打开。",
       );
     if (
+      c.draft &&
+      c.dir &&
+      !transfer &&
+      (!thread.cwd || !sameProject(thread.cwd, c.dir))
+    )
+      throw Error(
+        "草稿的原项目目录与当前会话不一致，未转移草稿。请核对目录后重新打开。",
+      );
+    if (
       c.needsHistorySync &&
       (!fullHistory(thread) ||
-        (!thread.turns.length && c.boundary?.count) ||
+        (c.boundary && thread.turns.length < c.boundary.count) ||
         !thread.cwd ||
         !sameProject(thread.cwd, c.dir))
     )
       throw Error("原会话的最新内容尚未确认，请稍后刷新。");
     c.needsHistorySync = false;
+    c.historyActive = hasRunningTurn(thread);
     c.firstTurnUnused = false;
     c.id = e.id;
     this.rememberSource(e.id, thread.forkedFromId || e.forkedFromId);
@@ -1879,9 +2028,25 @@ export class Account {
       )
         throw Error();
       const last = thread.turns.at(-1);
-      const known = state.turnId
-        ? thread.turns.find((t: Packet) => t.id === state.turnId)
-        : undefined;
+      const position = state.turnId
+        ? thread.turns.findIndex((t: Packet) => t.id === state.turnId)
+        : -1;
+      // Even an exact response ID cannot settle a request with a turn from
+      // before its submission. This check also covers restored checkpoints.
+      if (
+        state.turnId &&
+        (state.priorIds?.has(state.turnId) ||
+          state.boundary?.last === state.turnId ||
+          (position >= 0 &&
+            state.boundary &&
+            position < state.boundary.count &&
+            thread.turns[state.boundary.count - 1]?.id === state.boundary.last))
+      ) {
+        state.invalidReceipt = state.conflict = true;
+        state.turnId = undefined;
+      }
+      const known =
+        state.turnId && position >= 0 ? thread.turns[position] : undefined;
       const candidate = !state.turnId
         ? candidateTurn(
             thread.turns,
@@ -1932,11 +2097,7 @@ export class Account {
         this.beginTurn(known.id);
         return;
       }
-      if (
-        thread.status?.type === "active" ||
-        thread.turns.some((t: Packet) => t.status === "inProgress") ||
-        this.approval.length
-      ) {
+      if (hasRunningTurn(thread) || this.approval.length) {
         state.note = state.terminal
           ? "原任务已结束，历史中仍有任务运行。请稍后核对这条会话，可先使用其他会话。"
           : state.conflict
@@ -2021,11 +2182,13 @@ export class Account {
           return;
         }
         state.idle = true;
-        state.note = completed
-          ? "已找到完成记录，查看历史后不会重新填入原提问。"
-          : same
-            ? "有相同提问，但无法确认是本次发送。将保留草稿，请核对历史后再决定。"
-            : "未发现运行中的任务，仍需检查历史确认是否已执行。";
+        state.note = state.invalidReceipt
+          ? "回执引用了提交前的旧任务，未计为完成。请查看历史，原提问会保留。"
+          : completed
+            ? "已找到完成记录，查看历史后不会重新填入原提问。"
+            : same
+              ? "有相同提问，但无法确认是本次发送。将保留草稿，请核对历史后再决定。"
+              : "未发现运行中的任务，仍需检查历史确认是否已执行。";
       } else state.note = "服务尚未确认空闲，请稍后重新核对。";
     } catch {
       state.note = "核对失败，仍暂停发送。请稍后重试。";
@@ -2093,6 +2256,8 @@ export class Account {
   }
   private releaseThread(c: Conversation, interrupted = false) {
     if (c.pendingCheck && !interrupted) return;
+    c.releaseWriter?.();
+    c.releaseWriter = undefined;
     c.lease?.release(interrupted);
     c.lease = undefined;
   }
@@ -2103,14 +2268,14 @@ export class Account {
     const c = id && this.cache.get(id);
     if (!c || c.lease || c.otherWindow || !globalThis.navigator?.locks) return;
     c.otherWindow = true;
-    c.firstTurnUnused = false;
-    c.attached = false;
-    c.needsHistorySync = true;
+    c.requireSync();
     changed();
     void observeThread(key)
       .catch(() => {})
       .finally(() => {
         c.otherWindow = false;
+        // The user may have reopened the conversation during the other write.
+        c.requireSync();
         changed();
       });
   }
@@ -2276,6 +2441,7 @@ export class Account {
     this.turnError = undefined;
     changed();
     let pending: Message | undefined;
+    const revision = c.syncRevision;
     try {
       if (
         typeof document !== "undefined" &&
@@ -2284,6 +2450,30 @@ export class Account {
         !(await this.claim(c, epoch, text))
       )
         return;
+      if (typeof document !== "undefined" && c.writable) {
+        const writer = await claimWriter(c.dir);
+        if (
+          this.epoch !== epoch ||
+          this.chat !== c ||
+          this.removedElsewhere ||
+          !this.ready ||
+          this.sendBlocked
+        ) {
+          writer.release();
+          if (this.epoch !== epoch) return;
+          throw Error("账号或会话已变化，请核对草稿后重试。");
+        }
+        c.releaseWriter = writer.release;
+        if (
+          writer.conflict &&
+          !window.confirm(
+            "另一窗口正在写入相同项目或其上下级目录。并行修改可能覆盖文件。\n\n" +
+              c.dir +
+              "\n\n仍允许本次写入？取消后可改为只读。",
+          )
+        )
+          throw Error("已取消并行写入，草稿已保留。可改为只读后重试。");
+      }
       if (!c.attached || copy) {
         // Reopen by server ID, including after a restart. Only an explicit
         // request for a copy may create a second history record.
@@ -2349,11 +2539,7 @@ export class Account {
           (method === "thread/fork" && id === original)
         )
           throw Error("未确认工作目录、权限或会话标识，已取消发送");
-        if (
-          method === "thread/resume" &&
-          (r.thread.status?.type === "active" ||
-            r.thread.turns?.at(-1)?.status === "inProgress")
-        )
+        if (method === "thread/resume" && hasRunningTurn(r.thread))
           throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
         // A verified new thread is already allocated. Preserve its ID even
         // if sending the first turn must wait for a quota refresh.
@@ -2387,7 +2573,14 @@ export class Account {
               (partial ||
                 !c.boundary ||
                 c.boundary.count !== r.thread.turns.length)) ||
-            (c.tailStatus === "inProgress" && partial)
+            (partial &&
+              (c.historyActive ||
+                c.tailStatus === "inProgress" ||
+                (!!remoteTail &&
+                  !!c.boundary &&
+                  r.thread.turns.length < c.boundary.count) ||
+                r.turnsBackwardsCursor ||
+                r.itemsBackwardsCursor))
           ) {
             let actual = r.thread;
             if (partial) {
@@ -2396,6 +2589,8 @@ export class Account {
                 includeTurns: true,
               });
               if (this.epoch !== epoch) return;
+              if (read.turnsBackwardsCursor || read.itemsBackwardsCursor)
+                throw Error("原会话历史尚未读全，请先刷新。提问尚未发送。");
               actual = read.thread;
             }
             const latest = actual?.turns?.at(-1);
@@ -2404,6 +2599,7 @@ export class Account {
               !actual.cwd ||
               !sameProject(actual.cwd, c.dir) ||
               !fullHistory(actual) ||
+              (c.boundary && actual.turns.length < c.boundary.count) ||
               (!latest?.id &&
                 (actual.turns.length || c.boundary?.count || moved)) ||
               (moved && latest?.id === c.boundary?.last) ||
@@ -2414,10 +2610,7 @@ export class Account {
               throw Error(
                 "原会话的最新内容尚未确认，请先刷新历史。提问尚未发送。",
               );
-            if (
-              actual.status?.type === "active" ||
-              latest?.status === "inProgress"
-            )
+            if (hasRunningTurn(actual))
               throw Error("原会话仍有任务进行中，请等任务结束后刷新会话。");
             if (
               !c.boundary ||
@@ -2437,7 +2630,11 @@ export class Account {
                 "原会话已有新消息，已同步并保留草稿。请核对后再次发送。",
               );
             }
+            // From this point the verified full read is authoritative for
+            // ID guards, accounting and the next submission boundary.
+            r.thread = actual;
           }
+          c.historyActive = false;
           c.needsHistorySync = false;
           if (this.nativeThread === id) this.nativeThread = null;
         }
@@ -2453,6 +2650,7 @@ export class Account {
             messages: [...c.messages],
             failures: new Map(c.failures),
             writable: false,
+            releaseWriter: undefined,
           });
           this.cache.set(c.id, original);
           c.task = undefined;
@@ -2498,6 +2696,8 @@ export class Account {
         throw Error(
           this.quotaBlocked ? quotaMessage : "正在查询额度，请稍后再发送。",
         );
+      if (!copy && revision !== c.syncRevision)
+        throw Error("会话已在其他窗口更新，请先核对历史。提问尚未发送。");
       if (!c.id || (!copy && original && c.id !== original))
         throw Error("续聊目标变化，未发送。请重新打开原会话。");
       // Another account can begin writing while the server attaches.
@@ -2553,6 +2753,8 @@ export class Account {
           this.drafts?.disabled)
       )
         throw Error("本机草稿设置已变化，未发送。请先核对保存设置。");
+      if (!copy && revision !== c.syncRevision)
+        throw Error("会话已在其他窗口更新，请先核对历史。提问尚未发送。");
       c.lease?.mark();
       this.dispatchPending = false;
       c.firstTurnUnused = false;
@@ -2596,6 +2798,7 @@ export class Account {
           trace,
           dir: c.dir,
           boundary: c.boundary,
+          priorIds: new Set(c.previousTurns),
           submittedAt: this.submittedAt,
           request: e instanceof ReplyTimeout ? e.request : -1,
           checking: false,
@@ -2716,8 +2919,6 @@ export class Account {
     this.checkDeferred(c);
     if (c.boundary) c.boundary = { count: c.boundary.count + 1, last: turn.id };
     c.previousTurns.add(turn.id);
-    if (c.previousTurns.size > 64)
-      c.previousTurns.delete(c.previousTurns.values().next().value!);
     this.saveDrafts();
     this.releaseThread(c);
     this.unread = true;
@@ -2856,9 +3057,13 @@ export class Account {
       this.busy &&
       this.submitted &&
       !this.turn;
+    const historical =
+      state.priorIds?.has(late.id) ||
+      state.boundary?.last === late.id ||
+      !!(current && c.seenTurn(late.id));
     const conflict =
       !!(state.candidate && state.candidate !== late.id) ||
-      (current && c.seenTurn(late.id)) ||
+      historical ||
       !sameProject(c.dir, state.dir);
     const terminal = Object.hasOwn(outcomes, late.status);
     if (conflict)
@@ -2881,7 +3086,8 @@ export class Account {
     // official response. Never adopt a late turn over a newer live send.
     const next: SubmissionCheck = {
       ...state,
-      turnId: late.id,
+      turnId: historical ? undefined : late.id,
+      invalidReceipt: historical,
       conflict,
       terminal,
       checking: false,
@@ -2906,12 +3112,13 @@ export class Account {
       if (!current && typeof document !== "undefined" && !c.lease)
         void this.reserveCheck(c, next);
     }
-    if (late.status === "failed" && explain(late.error).quota) {
+    if (!historical && late.status === "failed" && explain(late.error).quota) {
       next.quotaChecked = late.id;
       this.verifyRecoveredQuota();
     }
     if (current) {
-      this.discardUnrelated(late.id);
+      if (historical) this.discardEarly();
+      else this.discardUnrelated(late.id);
       const ended = this.earlyResults.get(late.id)?.end?.params?.turn ?? late;
       if (!this.finishConflict(next, ended)) void this.checkSubmission();
     } else this.unread = true;
@@ -3012,10 +3219,17 @@ export class Account {
       p.threadId
     ) {
       const other = this.cache.get(p.threadId);
-      if (other?.firstTurnUnused) {
-        other.firstTurnUnused = false;
-        other.attached = false;
-      }
+      const id = p.turn?.id ?? p.turnId;
+      const external =
+        other !== c ||
+        this.dispatchPending ||
+        (!this.submitted &&
+          (other?.attached || !this.busy || m.method === "turn/started"));
+      if (
+        other &&
+        (other.firstTurnUnused || (external && id && !other.seenTurn(id)))
+      )
+        other.requireSync();
     }
     if (m.method === "thread/closed" && p.threadId) {
       this.loaded.delete(p.threadId);

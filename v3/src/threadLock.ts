@@ -1,3 +1,5 @@
+import { normalize } from "./projects.ts";
+
 // Web Locks serialize Hub windows sharing this WebView2 profile. Only an
 // opaque ticket is stored while dispatched. After a crash the browser drops
 // the lock but leaves this ticket, forcing an authoritative history read.
@@ -78,4 +80,65 @@ export function claimThread(name: string) {
 export async function observeThread(name: string) {
   // A shared waiter also wakes on a crashed or forcibly closed owner.
   await navigator.locks.request(name, { mode: "shared" }, () => {});
+}
+
+// Only transient lock names are shared, never project paths or account details.
+// Register before querying so simultaneous writers cannot both miss each other.
+const writerPrefix = "hubWrite23:";
+let windowId: string | undefined;
+
+export async function projectFingerprints(dir: string) {
+  const path = normalize(dir);
+  const parts = path.split("\\");
+  const prefixes = parts.flatMap((part, i) =>
+    part ? [parts.slice(0, i + 1).join("\\")] : [],
+  );
+  return Promise.all(
+    prefixes.map(async (prefix) => {
+      const data = new TextEncoder().encode(prefix);
+      const hash = await crypto.subtle.digest("SHA-256", data);
+      return Array.from(new Uint8Array(hash), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+    }),
+  );
+}
+
+export function conflictingPath(left: string[], right: string[]) {
+  return (
+    !!left.length &&
+    !!right.length &&
+    (left.includes(right.at(-1)!) || right.includes(left.at(-1)!))
+  );
+}
+
+export async function claimWriter(dir: string) {
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.query)
+    throw Error("无法检查其他窗口的写入状态，请切换只读或更新 WebView2。");
+  const parts = await projectFingerprints(dir);
+  const mine = writerPrefix + (windowId ??= crypto.randomUUID()) + ":";
+  const name = mine + parts.join(".");
+  const release = await new Promise<() => void>((resolve, reject) => {
+    void locks
+      .request(
+        name,
+        { mode: "shared" },
+        () => new Promise<void>((unlock) => resolve(unlock)),
+      )
+      .catch(reject);
+  });
+  try {
+    const { held } = await locks.query();
+    const conflict = held?.some(({ name }) => {
+      if (!name?.startsWith(writerPrefix) || name.startsWith(mine))
+        return false;
+      const fingerprints = name.split(":")[2];
+      return !!fingerprints && conflictingPath(parts, fingerprints.split("."));
+    });
+    return { release, conflict };
+  } catch {
+    release();
+    throw Error("无法核对其他窗口的项目写入，请切换只读或稍后重试。");
+  }
 }

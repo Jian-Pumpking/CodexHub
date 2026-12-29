@@ -189,7 +189,8 @@ test("instance start and confirmed restart never pass the selected thread", asyn
   assert.equal(calls[0][1].threadId, null);
   assert.equal(calls[2][1].threadId, null);
   assert.equal(a.chat.id, "thread");
-  assert.ok(a.chat.attached);
+  assert.ok(!a.chat.attached && a.chat.needsHistorySync);
+  assert.equal(a.chat.draft, "  检查这段代码\n");
 });
 
 test("Ctrl+N and switching projects keep the initial unassigned draft", () => {
@@ -4890,4 +4891,374 @@ test("an exact terminal receipt frees only the account while conflicting history
     assert.ok(!a.sendBlocked);
     assert.equal(a.journal.count, 1);
   }
+});
+
+// Alpha 23: the native app, other windows and RPC replies can progress independently.
+test("Skydive uses only the active handle and never forwards a thread or a prompt", async () => {
+  await withMemoryStorage(async () => {
+    for (const mode of [
+      "activated",
+      "isolated",
+      "failure",
+      "timeout",
+      "cancel",
+    ]) {
+      const a = account(mode);
+      prepare(a, "personal prompt");
+      const seen = [];
+      const prev = window.confirm;
+      try {
+        window.confirm = () => mode !== "cancel";
+        native = (name, args) => {
+          seen.push([name, args]);
+          if (name === "open_skydive") {
+            if (mode === "failure")
+              throw Error(
+                "Windows 未能激活 Skydive（0x80070490），请检查更新。",
+              );
+            if (mode === "timeout")
+              throw Error("Skydive 启动超时，请先查看任务栏。");
+            return mode;
+          }
+          return "requested";
+        };
+        await a.openSkydive();
+        const base = { key: a.key, epoch: a.epoch };
+        assert.deepEqual(
+          seen,
+          mode === "cancel"
+            ? []
+            : mode === "isolated"
+              ? [
+                  ["open_skydive", base],
+                  ["open_native", { ...base, threadId: null }],
+                ]
+              : [["open_skydive", base]],
+        );
+        assert.equal(a.chat.draft, "personal prompt");
+        assert.equal(a.nativeOpening, false);
+        if (mode === "cancel") {
+          assert.ok(a.chat.attached);
+          continue;
+        }
+        assert.ok(!a.chat.attached && a.chat.needsHistorySync);
+        if (mode === "failure" || mode === "timeout")
+          assert.match(a.error, /Skydive/);
+        else assert.match(a.nativeHint, /Skydive/);
+        const exported = a.trace.export();
+        assert.doesNotMatch(
+          exported,
+          /personal prompt|D:\/src|test-|Windows|任务栏/,
+        );
+        const row = JSON.parse(exported).events.at(-1);
+        assert.equal(row.event, "skydive");
+        assert.equal(row.status, mode === "failure" ? "error" : mode);
+        if (mode === "failure") assert.equal(row.code, 0x80070490);
+      } finally {
+        window.confirm = prev;
+      }
+    }
+  });
+});
+test("remote occupancy blocks thread handoff with an explanation until release", async () => {
+  const a = account();
+  prepare(a);
+  a.chat.otherWindow = true;
+  let opened = 0;
+  native = () => {
+    opened++;
+  };
+  assert.match(a.nativeThreadBlock, /另一窗口/);
+  await a.openNative();
+  assert.equal(opened, 0);
+  a.chat.otherWindow = false;
+  await a.openNative();
+  assert.equal(opened, 1);
+});
+test("native home or unsolicited progress forces a new check before continuing", async () => {
+  for (const mode of ["home", "started", "completed", "direct"]) {
+    const a = account("a");
+    const events = mockLive(a);
+    await a.send();
+    await tick();
+    events.length = 0;
+    const c = a.chat;
+    c.draft = "next";
+    const remote = matchingTurn(
+      "remote",
+      mode === "completed" ? "completed" : "inProgress",
+    );
+    if (mode === "home" || mode === "direct") {
+      await a.openNative(mode === "home");
+      assert.ok(events.some((e) => e[0] === "account/read"));
+      assert.equal(
+        events.find((e) => e[0] === "open_native")[1].threadId,
+        mode === "home" ? null : "thread",
+      );
+    } else notify(a, "turn/" + mode, { turn: remote });
+    assert.ok(c.needsHistorySync && !c.attached, mode);
+    const h = pendingHistory(
+      [matchingTurn(c.boundary.last, "completed"), remote],
+      mode === "completed" ? "idle" : "active",
+    );
+    const calls = replyOn(a, (p) =>
+      p.method === "thread/resume"
+        ? setupThread("thread", { thread: h })
+        : p.method === "thread/read"
+          ? { thread: h }
+          : { turn: matchingTurn("unexpected") },
+    );
+    await a.send();
+    await tick();
+    assert.ok(calls.some((p) => p.method === "thread/resume"));
+    assert.equal(
+      calls.filter((p) => p.method === "turn/start").length,
+      0,
+      mode,
+    );
+    assert.equal(c.draft, "next");
+  }
+});
+const qaEntry = { id: "thread", cwd: "D:/src", name: "prior" };
+const qaHistory = () =>
+  pendingHistory(
+    ["past", "last"].map((id) => ({
+      id,
+      status: "completed",
+      items: [{ type: "agentMessage", text: "old " + id }],
+    })),
+  );
+test("full history wins over a truncated resume even if the last ID matches", async () => {
+  for (const mode of [
+    "full",
+    "partial",
+    "new",
+    "still-partial",
+    "ordinary",
+    "empty",
+  ]) {
+    const a = account(),
+      h = qaHistory();
+    a.applyHistory(qaEntry, h);
+    a.chat.draft = "new";
+    native = () => true;
+    if (mode !== "ordinary") await a.openNative();
+    const short = pendingHistory(mode === "empty" ? [] : [h.turns[1]]);
+    const calls = replyOn(a, (p) => {
+      if (p.method === "thread/resume")
+        return setupThread("thread", { thread: mode === "full" ? h : short });
+      if (p.method === "thread/read")
+        return { thread: mode === "still-partial" ? short : h };
+      if (p.method === "turn/start")
+        return { turn: matchingTurn(mode === "new" ? "fresh" : "past") };
+      if (p.method) return { data: [] };
+    });
+    await a.send();
+    await tick();
+    a.receive(approvalFor("past", 800));
+    await tick();
+    assert.equal(a.chat.boundary.count, 2, mode);
+    assert.ok(a.chat.seenTurn("past"), mode);
+    assert.equal(a.approval.length, 0, mode);
+    assert.equal(a.turn, mode === "new" ? "fresh" : "", mode);
+    if (mode !== "new") {
+      await a.stop();
+      assert.ok(!calls.some((p) => p.method === "turn/interrupt"));
+    }
+    if (mode === "still-partial") {
+      assert.ok(!calls.some((p) => p.method === "turn/start"));
+      assert.equal(a.chat.draft, "new");
+    }
+  }
+});
+test("in-progress turns before the last one prevent ordinary and native sends", async () => {
+  for (const sparse of [false, true]) {
+    const a = account(),
+      history = qaHistory();
+    a.applyHistory(qaEntry, history);
+    a.chat.draft = "keep";
+    native = () => true;
+    if (sparse) await a.openNative();
+    const h = qaHistory();
+    h.turns[0].status = "inProgress";
+    delete h.status;
+    const calls = replyOn(a, (p) =>
+      p.method === "thread/resume"
+        ? setupThread("thread", { thread: sparse ? pendingHistory() : h })
+        : p.method === "thread/read"
+          ? { thread: h }
+          : { turn: matchingTurn("unexpected") },
+    );
+    await a.send();
+    assert.ok(!calls.some((p) => p.method === "turn/start"));
+    assert.equal(a.chat.draft, "keep");
+    assert.match(a.chat.sendError, /任务进行中/);
+  }
+});
+test("changing a draft's directory needs explicit transfer and resets write access", async () => {
+  const prev = window.confirm;
+  try {
+    for (const choice of ["decline", "accept", "alias"]) {
+      const a = account();
+      a.applyHistory(qaEntry, qaHistory());
+      a.chat.draft = "original";
+      a.chat.writable = true;
+      let prompts = 0;
+      window.confirm = () => {
+        prompts++;
+        return choice === "accept";
+      };
+      const target = choice === "alias" ? "d:\\SRC\\" : "D:/another";
+      const h = { ...qaHistory(), cwd: target };
+      const calls = replyOn(a, (p) =>
+        p.method === "thread/read"
+          ? { thread: h }
+          : p.method === "thread/resume"
+            ? setupThread("thread", { thread: h, cwd: target })
+            : { turn: matchingTurn("unexpected") },
+      );
+      await a.open(qaEntry);
+      assert.equal(prompts, choice === "alias" ? 0 : 1);
+      assert.equal(a.chat.draft, "original");
+      if (choice === "decline") {
+        await a.send();
+        assert.ok(a.failedOpen && a.sendBlocked);
+        assert.equal(a.chat.dir, qaEntry.cwd);
+      } else {
+        assert.equal(a.chat.dir, target);
+        assert.ok(!a.chat.writable && !a.failedOpen);
+      }
+      assert.deepEqual(
+        calls.map((p) => p.method),
+        ["thread/read"],
+      );
+    }
+  } finally {
+    window.confirm = prev;
+  }
+});
+test("historical IDs in late receipts never consume a new question or count it as done", async () => {
+  for (const after of [false, true]) {
+    const a = account(),
+      h = qaHistory();
+    const calls = await expireSubmission(a, h, h.turns);
+    if (after) await a.reviewSubmission();
+    a.receive({ id: calls[0].id, result: { turn: h.turns[0] } });
+    await tick();
+    await a.checkSubmission();
+    assert.match(a.chat.pendingCheck.note, /旧任务/);
+    await a.reviewSubmission();
+    await tick();
+    assert.ok(!a.sendBlocked && !a.busy);
+    assert.equal(a.chat.draft, "once");
+    assert.equal(a.journal.count, 0);
+    assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+  }
+});
+test("a stale balance cannot clear exhaustion after a slot change or a manual refresh", async () => {
+  for (const mode of ["same", "swapped", "displaced", "cap"]) {
+    const a = account();
+    prepare(a, "draft");
+    const now = Math.floor(Date.now() / 1000);
+    const sample = (usedPercent, resetsAt) => ({
+      usedPercent,
+      resetsAt,
+      windowDurationMins: 10080,
+    });
+    const data = (used, reset) =>
+      mode === "cap"
+        ? {
+            individualLimit: {
+              limit: "limited",
+              remainingPercent: 100 - used,
+              resetsAt: reset,
+            },
+          }
+        : mode === "swapped" && used !== 100
+          ? { secondary: sample(used, reset) }
+          : { primary: sample(used, reset) };
+    let snapshot = data(100, now + 50000);
+    const calls = replyOn(a, (p) =>
+      p.method === "account/rateLimits/read"
+        ? { rateLimits: snapshot, ordinaryUsageAllowed: true }
+        : { turn: matchingTurn("wrong") },
+    );
+    await a.refreshQuota();
+    assert.ok(a.quotaBlocked);
+    if (mode === "displaced") {
+      snapshot = { primary: { usedPercent: 20, windowDurationMins: 300 } };
+      await a.refreshQuota();
+    }
+    for (const reset of [now - 1000, now + 2000]) {
+      snapshot = data(7, reset);
+      await a.refreshQuota();
+      await a.send();
+      assert.ok(a.quotaBlocked, mode);
+      assert.equal(a.chat.draft, "draft");
+      assert.ok(!calls.some((p) => p.method === "turn/start"));
+    }
+    snapshot = data(7, now + 100000);
+    await a.refreshQuota();
+    assert.ok(!a.quotaBlocked, mode);
+  }
+});
+test("project writer fingerprints compare Windows paths without revealing paths or blocking siblings", async () => {
+  const { projectFingerprints: fp, conflictingPath: matches } =
+    await import("../src/threadLock.ts");
+  const root = await fp("D:/Team"),
+    child = await fp("d:\\team\\Work\\");
+  assert.ok(matches(root, child) && matches(child, root));
+  assert.ok(matches(child, await fp("D:/team/WORK")));
+  assert.ok(!matches(child, await fp("D:/team/other")));
+  assert.ok(!matches(root, await fp("D:/TeamX")));
+  assert.ok(!JSON.stringify(child).includes("team"));
+});
+
+test("fetching a shorter page cannot replace a known native handoff history", async () => {
+  for (const cursor of [true, false]) {
+    const a = account();
+    const h = qaHistory();
+    a.applyHistory(qaEntry, h);
+    a.chat.draft = "keep";
+    native = () => true;
+    await a.openNative();
+    replyOn(a, () =>
+      cursor
+        ? { thread: h, turnsBackwardsCursor: "previous-page" }
+        : { thread: pendingHistory(h.turns.slice(-1)) },
+    );
+    await a.open(qaEntry);
+    assert.ok(a.failedOpen && a.sendBlocked && a.chat.needsHistorySync);
+    assert.equal(a.chat.boundary.count, 2);
+    assert.ok(a.chat.seenTurn("past"));
+    assert.equal(a.chat.draft, "keep");
+    replyOn(a, () => ({ thread: h }));
+    await a.open(qaEntry);
+    assert.ok(!a.failedOpen && !a.chat.needsHistorySync);
+    assert.equal(a.chat.draft, "keep");
+  }
+});
+
+test("opening the desktop guide leaves a live task running and never retries a failed activation", async () => {
+  const a = account();
+  prepare(a, "first");
+  const calls = replyOn(a, (p) =>
+    p.method === "turn/start" ? { turn: matchingTurn("live") } : { data: [] },
+  );
+  await a.send();
+  await tick();
+  a.chat.draft = "second";
+  const commands = [];
+  native = (command, args) => {
+    commands.push([command, args.threadId]);
+    return "requested";
+  };
+  await a.openSkydiveGuide();
+  assert.deepEqual(commands, [["open_native", null]]);
+  assert.ok(a.busy && a.turn === "live" && a.chat.needsHistorySync);
+  notify(a, "turn/completed", { turn: matchingTurn("live", "completed") });
+  assert.equal(a.chat.draft, "second");
+  assert.equal(a.busy, false);
+  assert.equal(calls.filter((p) => p.method === "turn/start").length, 1);
+  assert.ok(!calls.some((p) => p.method === "turn/interrupt"));
 });

@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.22";
+export const hubVersion = "3.0.0-alpha.23";
 type Fields = {
   method?: string;
   request?: number;
@@ -12,6 +12,7 @@ type Fields = {
   forkedFromId?: string | null;
   count?: number;
   code?: number;
+  elapsedMs?: number;
   attached?: boolean;
   includeTurns?: boolean;
   createdAt?: number;
@@ -48,6 +49,12 @@ const statuses = new Set([
   "first",
   "invalid",
   "attached",
+  "starting",
+  "requested",
+  "activated",
+  "focused",
+  "isolated",
+  "blocked",
 ]);
 function project(v: Fields): Fields {
   return {
@@ -61,6 +68,7 @@ function project(v: Fields): Fields {
     forkedFromId: id(v.forkedFromId),
     count: num(v.count),
     code: num(v.code),
+    elapsedMs: num(v.elapsedMs),
     attached: bool(v.attached),
     includeTurns: bool(v.includeTurns),
     createdAt: num(v.createdAt),
@@ -71,6 +79,8 @@ function project(v: Fields): Fields {
 type Row = Fields & { time: number; trace: string; event: string };
 const events = [
   "open",
+  "native_window",
+  "skydive",
   "opened",
   "open_failed",
   "before",

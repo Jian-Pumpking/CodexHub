@@ -280,7 +280,28 @@
     flex-wrap: wrap;
   }
 }
+header .skydiveButton {
+  color: var(--accent);
+  background: var(--soft);
+  gap: 5px;
+  padding: 6px 9px;
+}
+header .skydiveButton:not(:disabled):hover {
+  background: var(--hover);
+}
+.workspace header :is(.skydiveButton, .nativeButton):disabled {
+  opacity: 0.54;
+  cursor: not-allowed;
+}
+@container (max-width: 620px) {
+  .workspace header .skydiveButton span {
+    display: none;
+  }
+}
 @container (max-width:480px) {
+  .workspace header :is(.skydiveButton, .nativeButton) {
+    padding-inline: 6px;
+  }
   .workspace .paneBar {
     padding-inline: 8px;
     gap: 4px;

@@ -519,6 +519,7 @@ fn main() {
             draft_crypto::restore_draft,
             export_trace,
             desktop::open_native,
+            desktop::open_skydive,
             desktop::native_status,
             desktop::control_native,
             auth::sign_in,

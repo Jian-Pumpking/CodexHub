@@ -1,6 +1,6 @@
 [package]
 name = "codex-hub"
-version = "3.0.0-alpha.22"
+version = "3.0.0-alpha.23"
 edition = "2021"
 
 [build-dependencies]
@@ -16,4 +16,5 @@ rfd = "0.15"
 base64 = "0.23.1"
 webview2-com = "0.39"
 windows-core = "0.62"
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }

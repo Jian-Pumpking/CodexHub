@@ -46,6 +46,150 @@ async function review(page) {
 
 module.exports = async function recoveryChecks(check) {
   await check(
+    "Skydive routing, user cancellation, failure and isolated desktop fallback",
+    async ({ page, click, enterPage }) => {
+      await enterPage(page);
+      await openThread(page);
+      await page.fill("textarea", "private draft");
+      const sky = page.getByRole("button", { name: "Skydive", exact: true });
+      page.once("dialog", (d) => d.dismiss());
+      await sky.click();
+      assert.ok(!(await page.evaluate(() => window.skyRequest)));
+      page.once("dialog", (d) => d.accept());
+      await sky.click();
+      await page
+        .locator(".notice")
+        .getByText(/Windows 已接受 Skydive/)
+        .waitFor();
+      assert.deepEqual(
+        await page.evaluate(() => Object.keys(window.skyRequest).sort()),
+        ["epoch", "key"],
+      );
+      assert.ok(!(await page.evaluate(() => window.native)));
+      assert.equal(await page.inputValue("textarea"), "private draft");
+      await page.evaluate(() => (window.skyError = true));
+      page.once("dialog", (d) => d.accept());
+      await sky.click();
+      await page
+        .getByText(/Skydive 启动超时/)
+        .first()
+        .waitFor();
+      await page.getByRole("button", { name: "从官方窗口进入" }).click();
+      await page
+        .locator(".notice")
+        .getByText(/请在左下角选择 Skydive/)
+        .waitFor();
+      assert.equal(await page.locator(".error").count(), 0);
+      assert.deepEqual(
+        await page.evaluate(() => [window.native.key, window.native.threadId]),
+        ["a", null],
+      );
+      await page.evaluate(() => (window.skyError = false));
+      await page.locator(".profile").nth(1).click();
+      await page.waitForSelector(".quotaNotice.warning");
+      page.once("dialog", (d) => d.accept());
+      await sky.click();
+      await page
+        .locator(".notice")
+        .getByText(/独立窗口/)
+        .waitFor();
+      assert.deepEqual(
+        await page.evaluate(() => [
+          window.skyRequest.key,
+          window.native.key,
+          window.native.threadId,
+        ]),
+        ["b", "b", null],
+      );
+      assert.deepEqual(await sent(page), []);
+      await click(".profile");
+      assert.equal(await page.inputValue("textarea"), "private draft");
+    },
+  );
+  await check(
+    "native launch from the account center forces a history read",
+    async ({ page, click, enterPage }) => {
+      await enterPage(page);
+      await openThread(page);
+      await send(page, "first");
+      await page.waitForSelector('button[title="停止"]:enabled');
+      await complete(page, 1);
+      await click(".overviewButton");
+      await page.locator(".accountBlock .nativeRow button").first().click();
+      await page.waitForFunction(() => !!window.native);
+      assert.equal(await page.evaluate(() => window.native.threadId), null);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => {
+        window.readTail = { id: "external", status: "inProgress", items: [] };
+        window.calls = [];
+      });
+      await send(page, "wait");
+      await page
+        .getByText(/原会话仍有任务进行中/)
+        .first()
+        .waitFor();
+      assert.deepEqual(await sent(page), []);
+      assert.ok(
+        await page.evaluate(() =>
+          window.calls.some((p) => p.method === "thread/read"),
+        ),
+      );
+      assert.equal(await page.inputValue("textarea"), "wait");
+    },
+  );
+  await check(
+    "project writes across windows require consent and release on completion",
+    async ({ page, another, enterPage }) => {
+      await enterPage(page);
+      await openThread(page);
+      const b = await another();
+      await b.locator(".profile").nth(1).click();
+      await b.waitForSelector(".quotaNotice.warning");
+      await openThread(b, false);
+      for (const pg of [page, b])
+        await pg.locator("[aria-label=项目权限]").selectOption("write");
+      await send(page, "project A");
+      await page.waitForSelector('button[title="停止"]:enabled');
+      let question = "";
+      b.once("dialog", async (d) => {
+        question = d.message();
+        await d.dismiss();
+      });
+      await send(b, "project B");
+      await b
+        .getByText(/已取消并行写入/)
+        .first()
+        .waitFor();
+      assert.match(question, /另一窗口/);
+      assert.deepEqual(await sent(b), []);
+      assert.equal(await b.inputValue("textarea"), "project B");
+      await complete(page, 1);
+      await b.waitForFunction(
+        async () =>
+          !(await navigator.locks.query()).held.some((l) =>
+            l.name.startsWith("hubWrite23:"),
+          ),
+      );
+      await b.locator("textarea").press("Enter");
+      await b.waitForSelector('button[title="停止"]:enabled');
+      assert.deepEqual(await sent(b), ["same"]);
+      const held = await b.evaluate(async () =>
+        (await navigator.locks.query()).held
+          .filter((l) => l.name.startsWith("hubWrite23:"))
+          .map((l) => l.name),
+      );
+      assert.equal(held.length, 1);
+      assert.doesNotMatch(held[0], /personal|project B/i);
+      await b.close();
+      await page.waitForFunction(
+        async () =>
+          !(await navigator.locks.query()).held.some((l) =>
+            l.name.startsWith("hubWrite23:"),
+          ),
+      );
+    },
+  );
+  await check(
     "approval target changes during held mouse, touch and Space actions",
     async ({ page, enterPage, click, ctx }) => {
       await enterPage(page);
@@ -331,6 +475,11 @@ module.exports = async function recoveryChecks(check) {
       await page.locator("textarea").press("Enter");
       await page.waitForSelector('button[title="停止"]:enabled');
       await p2.getByText(/另一窗口正在处理此会话/).waitFor();
+      assert.ok(await p2.locator(".nativeButton").isDisabled());
+      assert.match(
+        await p2.locator(".nativeButton").getAttribute("title"),
+        /另一窗口/,
+      );
       await send(p2, "other draft");
       assert.deepEqual(await sent(p2), ["older"]);
       assert.equal(await p2.inputValue("textarea"), "other draft");
@@ -346,6 +495,7 @@ module.exports = async function recoveryChecks(check) {
       await p2.keyboard.press("Escape");
       await complete(page, 3);
       await p2.waitForFunction(() => !document.querySelector(".targetWarning"));
+      assert.ok(await p2.locator(".nativeButton").isEnabled());
       await p2.evaluate(() => {
         window.readTail = {
           id: "t3",

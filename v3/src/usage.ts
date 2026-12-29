@@ -154,6 +154,44 @@ export class Usage {
       merged.individualLimit = cap;
     return merged;
   }
+  // A progress notification or a read may refer to the previous cycle of
+  // the same duration. Ignore its balance even if the server moved the slot.
+  private currentPeriods(q: Snapshot): Snapshot {
+    const current = { ...q };
+    for (const key of ["primary", "secondary"] as const) {
+      const sample = q[key];
+      if (!sample || sample.resetsAt == null) continue;
+      const duration = sample.windowDurationMins;
+      const old = duration
+        ? [
+            this.displaced.get(duration)?.window,
+            this.periods.primary,
+            this.periods.secondary,
+          ].filter((w) => w?.windowDurationMins === duration)
+        : [this.periods[key]];
+      const reset = Math.max(0, ...old.map((w) => w?.resetsAt ?? 0));
+      if (
+        sample.resetsAt < reset ||
+        !Number.isFinite(sample.resetsAt) ||
+        (duration &&
+          sample.resetsAt * 1000 < Date.now() - 60000 &&
+          this.blocked)
+      ) {
+        if ((sample.usedPercent ?? 0) < 100) delete current[key];
+        else if (reset && duration)
+          current[key] = { ...sample, resetsAt: reset };
+      }
+    }
+    const cap = q.individualLimit;
+    if (
+      cap &&
+      cap.resetsAt != null &&
+      cap.resetsAt < (this.periods.individualLimit?.resetsAt ?? 0) &&
+      (cap.limit === "unlimited" || cap.remainingPercent > 0)
+    )
+      delete current.individualLimit;
+    return current;
+  }
   // A read can complete after one or more newer progress events.
   private progress?: Snapshot;
   beginRead() {
@@ -167,6 +205,7 @@ export class Usage {
     const newer = this.progress;
     this.progress = undefined;
     if (snapshot?.limitId != null && snapshot.limitId !== "codex") return false;
+    if (snapshot) snapshot = this.currentPeriods(snapshot);
     const denial =
       allowed === false ||
       snapshot?.spendControlReached ||
@@ -247,6 +286,7 @@ export class Usage {
     alreadyConfirmed = false,
   ) {
     if (q?.limitId != null && q.limitId !== "codex") return;
+    if (q && !alreadyConfirmed) q = this.currentPeriods(q);
     if (fromRead && !alreadyConfirmed) this.confirmPeriods(q);
     if (this.progress && !fromRead && q)
       this.progress = this.mergeWindows(this.progress, q);
