@@ -137,6 +137,8 @@ function rowModel(row: Row) {
 }
 function describe(row: Row, index?: Map<string, Entry>) {
   const { account, chat, thread } = row;
+  if (row.record?.ephemeral)
+    return { dir: "", name: "临时接力", project: "结果在原会话" };
   if (!account.ready)
     return { dir: "", name: "待核对会话", project: "连接后查看" };
   const current = chat ?? account.cache.get(thread);
@@ -216,14 +218,18 @@ function TaskLine({ row, jump }: { row: Row; jump: Navigation }) {
         )}
       </div>
       <div className="rowActions">
-        <button
-          disabled={blocked || (!a.ready && a.busy)}
-          title={blocked ? "请等待该账号当前任务结束" : action + " · " + code}
-          onClick={() => jump(a, thread, chat)}
-        >
-          {action}
-          <ArrowUpRight />
-        </button>
+        {r?.ephemeral ? (
+          <small>仅计入用量</small>
+        ) : (
+          <button
+            disabled={blocked || (!a.ready && a.busy)}
+            title={blocked ? "请等待该账号当前任务结束" : action + " · " + code}
+            onClick={() => jump(a, thread, chat)}
+          >
+            {action}
+            <ArrowUpRight />
+          </button>
+        )}
         {running && turn && (
           <button
             className="rowStop"

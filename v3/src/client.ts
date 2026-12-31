@@ -322,6 +322,12 @@ function promptText(item: Packet) {
 }
 
 export class Conversation {
+  messageEnds = new Map<string, number>();
+  relayUnsaved = false;
+  ephemeral = false;
+  // A dispatched task has no draft slot until Codex allocates an ID.
+  // "new:<dir>" may already contain a different, unsent question.
+  allocating = false;
   boundary?: HistoryBoundary;
   // Neither a dismissed banner nor another conversation can clear this flag.
   needsHistorySync = false;
@@ -412,6 +418,7 @@ export class Conversation {
 // A reservation belongs to one dedicated conversation. It is never persisted
 // or inferred from a prompt, a display name or a server-provided title.
 export type TeamSeat = {
+  relay?: { owner: Account; prompt: string };
   chat: Conversation;
   label: string;
   valid: () => boolean;
@@ -477,9 +484,10 @@ function verifyIdentity(email: string, target?: Account, hash?: string) {
 }
 
 export class Account {
+  relayPeer?: Account;
   team?: TeamSeat;
   get occupied() {
-    return this.busy || !!this.team;
+    return this.busy || !!this.team || !!this.relayPeer;
   }
   epoch = "";
   email = "";
@@ -624,6 +632,7 @@ export class Account {
     if (
       !this.ready ||
       this.nativeOpening ||
+      this.relayPeer ||
       this.team ||
       this.nativeAction ||
       (close && (this.busy || this.approval.length))
@@ -727,6 +736,7 @@ export class Account {
     }
   }
   get nativeWindowBlock() {
+    if (this.relayPeer || this.team?.relay) return "请等待接力结束";
     if (!this.ready) return "请先连接账号";
     if (this.removedElsewhere || this.bindingConflict) return "请先核对账号";
     if (this.team) return "协作期间请在当前工作区处理任务";
@@ -1072,6 +1082,7 @@ export class Account {
   private checkedReset?: number;
   get canCompose() {
     return (
+      !this.relayPeer &&
       !this.team &&
       this.ready &&
       !this.failedOpen &&
@@ -1086,7 +1097,22 @@ export class Account {
     return this.usage.blocked;
   }
   get sendBlocked() {
-    return !!this.team || this.dispatchBlocked;
+    return !!this.team || !!this.relayPeer || this.dispatchBlocked;
+  }
+  get routingHold() {
+    return (
+      this.applyingDraftSettings ||
+      !!this.draftError ||
+      !!this.failedOpen ||
+      this.chat.otherWindow ||
+      this.chat.historyActive ||
+      this.nativeOpening ||
+      this.nativeAction ||
+      this.verifyingIdentity ||
+      [...this.cache.values()].some(
+        (c) => c.pendingCheck || c.deferredChecks.length,
+      )
+    );
   }
   private get dispatchBlocked() {
     return (
@@ -1161,6 +1187,7 @@ export class Account {
     const listed = new Set(this.list.map((t) => t.id));
     return [...this.cache.values()].filter(
       (c) =>
+        !c.ephemeral &&
         c !== this.chat &&
         c.dir &&
         (c.draft || c.pendingCheck) &&
@@ -1196,7 +1223,10 @@ export class Account {
     return this.profile.key;
   }
   get dirty() {
-    return !!this.chat.draft || [...this.cache.values()].some((c) => c.draft);
+    return (
+      !!this.chat.draft ||
+      [...this.cache.values()].some((c) => c.draft || c.relayUnsaved)
+    );
   }
   private draftWork = Promise.resolve();
   private lastCheckpoint = "";
@@ -1337,7 +1367,8 @@ export class Account {
       for (const c of new Set([this.chat, ...this.cache.values()])) {
         // A new team prompt has no stable draft key until thread/start.
         // Keep an unrelated unsent "new:<project>" draft intact.
-        if (this.team?.chat === c && !c.id) continue;
+        if (c.ephemeral || ((this.team?.chat === c || c.allocating) && !c.id))
+          continue;
         const pending =
           c.pendingCheck ??
           (this.chat === c && this.submitted
@@ -1595,6 +1626,8 @@ export class Account {
   }
   async connect(restart = false) {
     if (
+      this.relayPeer ||
+      this.team?.relay ||
       this.busy ||
       (restart && this.unresolved) ||
       this.removedElsewhere ||
@@ -1838,6 +1871,9 @@ export class Account {
     }
   }
   releaseIdle() {
+    // The temporary worker borrows the peer's editor and restores it when
+    // done. Do not discard the messages underneath it during a long run.
+    if (this.team?.relay || this.chat.allocating) return;
     for (const [request, { thread, state }] of this.lateRequests)
       if (
         this.cache.get(thread)?.pendingCheck !== state &&
@@ -1845,7 +1881,7 @@ export class Account {
       )
         this.lateRequests.delete(request);
     for (const [key, c] of this.cache) {
-      if (c === this.chat) continue;
+      if (c === this.chat || c.relayUnsaved) continue;
       // open() reloads history. Keep drafts, model choices and failure labels.
       if (c.messages.length) c.messages = [];
       if (!c.pendingCheck && !c.attached && !c.needsHistorySync)
@@ -2085,6 +2121,7 @@ export class Account {
     c.attached = false;
     c.writable = false;
     c.messages = [];
+    c.messageEnds.clear();
     c.rememberTurns(thread.turns);
     c.boundary = historyBoundary(thread.turns);
     const last = thread.turns?.at(-1);
@@ -2123,6 +2160,7 @@ export class Account {
             text: promptText(item),
           });
       }
+      if (t.id) c.messageEnds.set(t.id, c.messages.length);
     }
     this.cache.set(e.id, c);
     this.failedOpen = undefined;
@@ -2146,6 +2184,13 @@ export class Account {
     const c = this.chat,
       state = c.pendingCheck,
       epoch = this.epoch;
+    if (c.ephemeral) {
+      if (state)
+        state.note =
+          "临时接力未收到确认，不能从普通历史回读。请等待回执或停止接力，勿重复发送。";
+      changed();
+      return;
+    }
     if (
       !state ||
       !this.ready ||
@@ -2535,11 +2580,49 @@ export class Account {
     );
   }
   send() {
-    if (this.team) return Promise.resolve();
+    if (this.team || this.relayPeer) return Promise.resolve();
     return this.submit(false);
   }
+  async dispatchNew(
+    c: Conversation,
+    valid: () => boolean,
+    mode: "auto" | "manual",
+  ) {
+    if (
+      this.occupied ||
+      !this.ready ||
+      this.routingHold ||
+      !valid() ||
+      !c.dir ||
+      !c.draft.trim() ||
+      c.id ||
+      c.attached ||
+      c.messages.length ||
+      c.pendingCheck ||
+      c.allocating ||
+      [...this.cache.values()].includes(c)
+    )
+      return;
+    const previous = this.chat;
+    c.allocating = true;
+    this.chat = c;
+    try {
+      await this.submit(false, undefined, valid, mode);
+    } finally {
+      // After allocation, even a failed first turn belongs to this exact ID.
+      if (!c.id && this.chat === c) this.chat = previous;
+      c.allocating = false;
+      changed();
+    }
+  }
   async sendCopy(expectedId: string) {
-    if (this.team || !expectedId || expectedId !== this.chat.id) return;
+    if (
+      this.team ||
+      this.relayPeer ||
+      !expectedId ||
+      expectedId !== this.chat.id
+    )
+      return;
     await this.submit(true);
   }
   async sendTeam(seat: TeamSeat, text: string) {
@@ -2556,9 +2639,80 @@ export class Account {
     seat.answer = undefined;
     await this.submit(false, seat);
   }
-  private async submit(copy: boolean, seat?: TeamSeat) {
+  // Relay takes the *original* writer lease. Only a confirmed idle, unchanged
+  // history can be shared. Never resume an original under another profile.
+  async reserveRelay(peer: Account, valid: () => boolean) {
+    const c = this.chat,
+      epoch = this.epoch;
+    if (this.occupied || this.routingHold) return false;
+    this.relayPeer = peer;
+    this.busy = true;
+    if (!valid()) return false;
+    this.doing = "正在核对原会话";
+    c.sendError = "";
+    changed();
+    if (
+      typeof document !== "undefined" &&
+      !(await this.claim(c, epoch, c.draft))
+    )
+      return false;
+    if (!valid() || this.epoch !== epoch) return false;
+    const r = await this.rpc("thread/read", {
+      threadId: c.id,
+      includeTurns: true,
+    });
+    if (!valid() || this.epoch !== epoch) return false;
+    const t = r.thread,
+      tail = t?.turns?.at(-1);
+    if (
+      t?.id !== c.id ||
+      !t.cwd ||
+      !sameProject(t.cwd, c.dir) ||
+      !["idle", "notLoaded"].includes(t.status?.type) ||
+      !fullHistory(t) ||
+      r.turnsBackwardsCursor ||
+      r.itemsBackwardsCursor ||
+      !tail?.id ||
+      tail.id !== c.boundary?.last ||
+      t.turns.length !== c.boundary?.count ||
+      c.changedTail(tail) ||
+      t.turns.some(
+        (v: Packet) =>
+          !v.id || !c.seenTurn(v.id) || !Object.hasOwn(outcomes, v.status),
+      )
+    ) {
+      c.requireSync();
+      throw Error("原会话正在运行或历史有变化，请重新打开原记录核对后再接力。");
+    }
+    c.lease?.mark();
+    this.doing = peer.profile.name + " 接力中";
+    return true;
+  }
+  endRelay(peer: Account, c: Conversation) {
+    if (this.relayPeer !== peer) return;
+    this.releaseThread(c);
+    this.relayPeer = undefined;
+    this.doing = "";
+    this.busy = false;
+    this.saveDrafts();
+    changed();
+  }
+  releaseTemporary(c: Conversation) {
+    if (!c.ephemeral || !c.id || this.cache.get(c.id) !== c) return;
+    this.cache.delete(c.id);
+    if (this.ready)
+      void this.rpc("thread/unsubscribe", { threadId: c.id }).catch(() => {});
+  }
+  private async submit(
+    copy: boolean,
+    seat?: TeamSeat,
+    route?: () => boolean,
+    mode?: "auto" | "manual",
+  ) {
     const blocked = () =>
-      this.dispatchBlocked || (!!seat && (this.team !== seat || !seat.valid()));
+      this.dispatchBlocked ||
+      (!!route && !route()) ||
+      (!!seat && (this.team !== seat || !seat.valid()));
     const c = this.chat,
       original = c.id,
       freshThread = !original,
@@ -2572,6 +2726,7 @@ export class Account {
     if (!text.trim() || !this.ready || this.busy || !c.dir || blocked()) return;
     this.trace.begin();
     const trace = this.trace.current;
+    if (route) this.trace.record("dispatch", { status: mode }, trace);
     this.trace.record("before", {
       beforeId: original,
       attached: c.attached,
@@ -2613,7 +2768,11 @@ export class Account {
         (v) => acknowledged.get(v) !== v.writeAttempt,
       );
       if (!others.length) return true;
-      if (seat) {
+      if (seat || route) {
+        if (route) {
+          c.sendError = "其他账号正在写入此项目，已暂停分发。";
+          return false;
+        }
         c.sendError = "其他账号有重叠的写入任务，协作写入已取消。";
         return false;
       }
@@ -2671,6 +2830,8 @@ export class Account {
           throw Error("账号或会话已变化，请核对草稿后重试。");
         }
         c.releaseWriter = writer.release;
+        if (route && writer.conflict)
+          throw Error("另一窗口正在写入该项目，已暂停分发。");
         if (seat && writer.conflict)
           throw Error("另一窗口正在写入该项目，协作写入已取消。");
         if (
@@ -2716,7 +2877,16 @@ export class Account {
                 : "正在核对账号状态，请稍后再发送。",
             );
         }
+        if (
+          seat?.relay &&
+          (!freshThread ||
+            method !== "thread/start" ||
+            !c.ephemeral ||
+            blocked())
+        )
+          throw Error("接力状态已变化，未发送。");
         const r = await this.rpc(method, {
+          ...(seat?.relay ? { ephemeral: true } : {}),
           ...(c.model ? { model: c.model } : {}),
           cwd: c.dir,
           sandbox: c.writable ? "workspace-write" : "read-only",
@@ -2728,7 +2898,14 @@ export class Account {
         if (c.pendingCheck) throw Error("收到了原任务的回执，请先核对原会话。");
         const id = r.thread?.id;
         if (
-          seat &&
+          seat?.relay &&
+          (r.thread?.ephemeral !== true ||
+            r.thread.path ||
+            id === seat.relay.owner.chat.id)
+        )
+          throw Error("CLI 未确认独立临时会话，未发送接力内容。");
+        if (
+          (seat || route) &&
           freshThread &&
           (typeof id !== "string" ||
             this.cache.has(id) ||
@@ -2738,9 +2915,14 @@ export class Account {
             r.thread?.forkedFromId ||
             r.thread?.parentThreadId)
         )
-          throw Error("无法确认独立的协作会话，任务未发送。");
+          throw Error(
+            route
+              ? "无法确认独立的新会话，任务未发送。"
+              : "无法确认独立的协作会话，任务未发送。",
+          );
         if (
           id &&
+          !c.ephemeral &&
           (r.sandbox?.type === "readOnly" ||
             r.sandbox?.type === "workspaceWrite")
         ) {
@@ -2914,6 +3096,7 @@ export class Account {
       if (this.epoch !== epoch) return;
       if (
         typeof document !== "undefined" &&
+        !c.ephemeral &&
         (freshThread || copy) &&
         !(await this.claim(c, epoch, text))
       )
@@ -2946,7 +3129,7 @@ export class Account {
       pending = this.submitted = { role: "user", text };
       c.messages.push(pending);
       c.draft = "";
-      const persistBeforeSend = !!this.profile.saveDrafts;
+      const persistBeforeSend = !c.ephemeral && !!this.profile.saveDrafts;
       const checkpoint = this.saveDrafts();
       changed();
       if (persistBeforeSend && !checkpoint)
@@ -2985,12 +3168,17 @@ export class Account {
       // checkpoint. A cancelled or rebound pair must never send a later stage.
       if (seat && (this.team !== seat || !seat.valid() || seat.chat !== c))
         throw Error("协作已停止或账号状态变化，未提交本轮。");
+      if (
+        route &&
+        (!route() || this.chat !== c || this.team || this.dispatchBlocked)
+      )
+        throw Error("分发条件已变化，未提交本轮。");
       c.lease?.mark();
       this.dispatchPending = false;
       c.firstTurnUnused = false;
       const r = await this.rpc("turn/start", {
         threadId: c.id,
-        input: [{ type: "text", text }],
+        input: [{ type: "text", text: seat?.relay?.prompt ?? text }],
         ...(c.model ? { model: c.model } : {}),
         ...(c.effort ? { effort: c.effort } : {}),
       });
@@ -3164,6 +3352,22 @@ export class Account {
     if (!current()) return;
     w.reading = true;
     try {
+      if (c.ephemeral) {
+        const { thread } = await this.rpc("thread/read", {
+          threadId: c.id,
+          includeTurns: false,
+        });
+        if (!current()) return;
+        if (
+          thread?.id !== c.id ||
+          thread?.ephemeral !== true ||
+          thread.status?.type !== "active"
+        )
+          throw Error();
+        w.failures = 0;
+        this.turnNotice = "";
+        return;
+      }
       const result = await this.rpc("thread/read", {
         threadId: w.thread,
         includeTurns: true,
@@ -3247,6 +3451,7 @@ export class Account {
       this.baseline?.outputTokens,
     );
     task.baseline = this.baseline;
+    task.ephemeral = this.chat.ephemeral;
     task.previousTurn = this.priorTurn;
     task.model = this.chat.model || this.chat.savedModel;
     task.record(this.doing);
@@ -3352,6 +3557,7 @@ export class Account {
     this.checkDeferred(c);
     if (c.boundary) c.boundary = { count: c.boundary.count + 1, last: turn.id };
     c.previousTurns.add(turn.id);
+    c.messageEnds.set(turn.id, c.messages.length);
     this.saveDrafts();
     this.releaseThread(c);
     this.unread = true;

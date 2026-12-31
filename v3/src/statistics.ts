@@ -29,6 +29,7 @@ export function failureType(message: string): Failure {
   return "other";
 }
 export type TaskRecord = {
+  ephemeral?: true;
   thread: string;
   turn: string;
   end: number;
@@ -108,6 +109,7 @@ export function taskRecord(
   return {
     thread,
     turn: task.id,
+    ...(task.ephemeral ? { ephemeral: true } : {}),
     end,
     duration: task.duration,
     outcome: task.outcome,
@@ -140,6 +142,7 @@ export function readRecord(value: unknown): TaskRecord | undefined {
   return {
     thread: r.thread,
     turn: r.turn,
+    ...(r.ephemeral === true ? { ephemeral: true } : {}),
     end: r.end,
     model: modelId(r.model),
     outcome: r.outcome,

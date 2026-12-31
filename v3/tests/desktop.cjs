@@ -16,8 +16,9 @@ async function setup(browser, errors, options = {}) {
   const page = await ctx.newPage();
   const vault = new Map();
   await ctx.exposeFunction("mockProtection", (cmd, p) => {
-    if (cmd === "protect_draft") {
-      const sealed = "hub20." + crypto.randomUUID();
+    if (cmd === "protect_draft" || cmd === "protect_relay") {
+      const sealed =
+        (cmd === "protect_relay" ? "hub26." : "hub20.") + crypto.randomUUID();
       vault.set(p.owner + sealed, p.data);
       return sealed;
     }
@@ -76,7 +77,14 @@ async function setup(browser, errors, options = {}) {
           listeners[args.event] = args.handler;
           return args.handler;
         }
-        if (cmd === "protect_draft" || cmd === "restore_draft")
+        if (
+          [
+            "protect_draft",
+            "restore_draft",
+            "protect_relay",
+            "restore_relay",
+          ].includes(cmd)
+        )
           return window.mockProtection(cmd, args);
         if (cmd === "folder") return window.folder || "D:/personal";
         const { key, epoch, data } = args;
@@ -223,7 +231,12 @@ async function setup(browser, errors, options = {}) {
             },
             "thread/start": {
               thread: {
-                id: window.teamTest ? "team-" + key : "same",
+                id: window.dispatchTest
+                  ? (params.ephemeral ? "temp" : "new") + "-" + key + "-" + id
+                  : window.teamTest
+                    ? "team-" + key
+                    : "same",
+                ephemeral: params.ephemeral === true,
                 cwd: params?.cwd,
               },
               cwd: params?.cwd,
@@ -239,6 +252,7 @@ async function setup(browser, errors, options = {}) {
             },
             "windowsSandbox/readiness": { status: "ready" },
             "turn/interrupt": {},
+            "thread/unsubscribe": { status: "unsubscribed" },
             "turn/start": {
               turn: {
                 id: "t" + (window.round[key] + 1),
@@ -1476,12 +1490,15 @@ async function run() {
       },
     );
     await require("./recovery.cjs")(check);
+    await require("./dispatch.cjs")(check);
     console.log("Desktop smoke passed");
   } finally {
     await browser.close();
   }
 }
-run().catch((err) => {
-  console.error(err);
-  process.exitCode = 1;
-});
+module.exports = { setup };
+if (require.main === module)
+  run().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });

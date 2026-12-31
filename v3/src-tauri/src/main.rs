@@ -333,16 +333,27 @@ fn allowed_request(data: &Value) -> bool {
             | "turn/interrupt",
         ) => true,
         Some("thread/list") => params["currentAccountOnly"] == true,
+        Some("thread/unsubscribe") => {
+            valid_options(params, &["threadId"]) && params["threadId"].is_string()
+        }
         Some("windowsSandbox/readiness" | "account/usage/read") => valid_options(params, &[]),
         Some("model/list") => {
             valid_options(params, &["includeHidden", "cursor", "limit"])
                 && params["includeHidden"] == false
         }
         Some("thread/start" | "thread/fork" | "thread/resume") => {
+            if params.get("ephemeral").is_some()
+                && (data["method"] != "thread/start"
+                    || params["ephemeral"] != true
+                    || params.get("threadId").is_some())
+            {
+                return false;
+            }
             valid_options(
                 params,
                 &[
                     "threadId",
+                    "ephemeral",
                     "cwd",
                     "sandbox",
                     "approvalPolicy",
@@ -371,6 +382,20 @@ fn allowed_request(data: &Value) -> bool {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+    #[test]
+    fn transient_work_never_forks_or_resumes_a_stored_thread() {
+        let mut req = json!({"method":"thread/start","params":{"ephemeral":true,"cwd":"D:/work","sandbox":"read-only","approvalPolicy":"on-request","approvalsReviewer":"user"}});
+        assert!(allowed_request(&req));
+        req["params"]["ephemeral"] = json!(false);
+        assert!(!allowed_request(&req));
+        req["params"]["ephemeral"] = json!(true);
+        req["params"]["threadId"] = json!("stored");
+        assert!(!allowed_request(&req));
+        for method in ["thread/resume", "thread/fork"] {
+            req["method"] = json!(method);
+            assert!(!allowed_request(&req));
+        }
+    }
     #[test]
     fn only_account_wide_usage_is_accepted() {
         assert!(allowed_request(
@@ -551,6 +576,10 @@ fn main() {
             draft_crypto::protect_draft,
             #[cfg(windows)]
             draft_crypto::restore_draft,
+            #[cfg(windows)]
+            draft_crypto::protect_relay,
+            #[cfg(windows)]
+            draft_crypto::restore_relay,
             export_trace,
             desktop::open_native,
             desktop::open_skydive,

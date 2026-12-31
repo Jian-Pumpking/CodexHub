@@ -19,6 +19,7 @@ import { elapsed } from "./monitor.ts";
 import "./team.css";
 
 type Props = {
+  initialDir?: string;
   active: Account;
   pair: string[];
   job?: TeamRun;
@@ -146,7 +147,7 @@ export function TeamPanel(props: Props) {
       others[0],
   );
   const [mode, setMode] = useState<TeamMode>("read");
-  const [dir, setDir] = useState(active.chat.dir);
+  const [dir, setDir] = useState(props.initialDir ?? active.chat.dir);
   const [secondDir, setSecond] = useState("");
   const [error, setError] = useState("");
   if (job) return <Progress {...props} job={job} />;

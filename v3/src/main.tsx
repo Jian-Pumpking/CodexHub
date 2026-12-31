@@ -7,6 +7,7 @@ import { TeamPanel } from "./TeamPanel";
 import type { TeamRun } from "./collaboration";
 import {
   UsersRound,
+  Route,
   Blend,
   ChevronDown,
   ChevronRight,
@@ -59,7 +60,16 @@ import "./style.css";
 import "./center.css";
 import "./panes.css";
 import { Workspace, Logo, colors, letter } from "./Workspace";
-import { ProjectLinks, choosePair } from "./projects";
+import { ProjectLinks, choosePair, normalize } from "./projects";
+import {
+  DispatchQueue,
+  pairKey,
+  restorePair,
+  verified,
+  blank,
+} from "./dispatch";
+import { DispatchDesk, LinkPanel } from "./DispatchDesk";
+import { clearRelayData } from "./relay";
 import { DraftStore } from "./drafts";
 import { Journal } from "./journal";
 import { SessionTrace } from "./trace";
@@ -237,6 +247,8 @@ async function eraseAccountData(key: string, owner?: string) {
     await new Journal(changed).clear(owner);
     new DraftStore(localStorage, owner).clear();
     clearThreadTickets(owner, localStorage);
+    clearRelayData(owner, localStorage);
+    if (preference(pairKey)?.includes(owner)) localStorage.removeItem(pairKey);
     links.load(localStorage);
     links.forget(localStorage, owner);
   }
@@ -451,6 +463,19 @@ function TraceDialog({ account }: { account: Account }) {
 }
 
 function App() {
+  const [deskOpen, setDeskOpen] = useState(false);
+  const [deskSearch, setDeskSearch] = useState("");
+  const [queueRef] = useState(() => {
+    const pair = restorePair(preference(pairKey) ?? "");
+    return {
+      current: pair
+        ? new DispatchQueue(pair, (dir) => links.get(dir))
+        : undefined,
+    };
+  });
+  const queue = queueRef.current;
+  useEffect(() => queue?.watch(), [queue]);
+  const [teamDir, setTeamDir] = useState<string>();
   const [job, setJob] = useState<TeamRun>();
   const [teamGoal, editGoal] = useState("");
   const [limits, setLimits] = useState(loadLimits);
@@ -475,6 +500,14 @@ function App() {
   const intent = useRef(0);
   const [pair, setPair] = useState<string[]>([]);
   const split = pair.length === 2 && pair.every((k) => accounts.has(k));
+  const unified = !!(
+    queue?.intact &&
+    (queue.ready || (deskOpen && queue.dirty)) &&
+    queue.pair.includes(a) &&
+    !split &&
+    a.ready
+  );
+  const desk = unified && deskOpen;
   const inputs = useRef(new Map<Account, HTMLTextAreaElement>());
   const panelBeforeSplit = useRef(true);
   const lastPair = useRef<Account[]>([]);
@@ -488,10 +521,12 @@ function App() {
     inputs.current.get(v)?.focus();
   }
   function select(next: string) {
+    setDeskOpen(false);
     setKey(next);
     setPair((prev) => choosePair(prev, key, next));
   }
   function toggleSplit() {
+    setDeskOpen(false);
     if (split) {
       lastPair.current = pair.map((k) => accounts.get(k)!);
       setPair([]);
@@ -517,6 +552,48 @@ function App() {
   }
   function hideDrawer() {
     if (split && window.innerWidth < 1140) show(false);
+  }
+  function link(selected?: [Account, Account]) {
+    if (queue?.pair[0] !== selected?.[0] || queue?.pair[1] !== selected?.[1]) {
+      if (queue?.pair.some((a) => a.relayPeer || a.chat.allocating)) {
+        alert("请等接力或分发提交结束后再更改关联。");
+        return;
+      }
+      if (
+        queue?.dirty &&
+        !confirm("更改关联将清除本窗口的新任务草稿和等待队列，确定继续？")
+      )
+        return;
+      queue?.stop();
+      const next =
+        selected && new DispatchQueue(selected, (dir) => links.get(dir));
+      queueRef.current = next;
+      setPreference(pairKey, JSON.stringify(next?.owners ?? []));
+    }
+    if (selected) {
+      setPair([]);
+      show(true);
+      setKey(selected[0].key);
+    }
+    setDeskOpen(!!selected);
+    dialog("");
+    changed();
+  }
+  function newTask(dir: string) {
+    if (!unified || !queue) return;
+    const r = queue.draft;
+    if (dir && !sameProject(r.dir, dir)) {
+      if (
+        r.text.trim() &&
+        r.dir &&
+        !confirm("新任务还有草稿，带到新项目并切回只读？")
+      )
+        return;
+      r.dir = dir;
+      r.writable = false;
+    }
+    setDeskOpen(true);
+    changed();
   }
   const [collapsed, fold] = useState<string[]>([]);
   const projectOwner = (dir: string) =>
@@ -597,8 +674,11 @@ function App() {
       e.preventDefault();
       if (
         (login.active ||
+          queueRef.current?.dirty ||
           [...accounts.values()].some((v) => v.occupied || v.dirty)) &&
-        !confirm("退出会中断登录或任务。未启用本机保存的草稿将清除，确定退出？")
+        !confirm(
+          "退出会中断登录或任务，清除等待队列以及尚未保存的草稿和接力答复，确定退出？",
+        )
       )
         return;
       const flushed = flushDrafts();
@@ -610,6 +690,7 @@ function App() {
         render();
         return;
       }
+      queueRef.current?.stop();
       await Promise.allSettled([
         login.cancel(),
         ...[...accounts.values()].map((v) => v.close()),
@@ -648,11 +729,16 @@ function App() {
       }
       if (e.key === "o" && a.ready) {
         e.preventDefault();
-        void choose();
+        if (desk)
+          document
+            .querySelector<HTMLButtonElement>(".dispatchTools button")
+            ?.click();
+        else void choose();
       }
       if (e.key === "n") {
         e.preventDefault();
-        a.fresh(c.dir);
+        if (unified) newTask(desk ? queue!.draft.dir : c.dir);
+        else a.fresh(c.dir);
       }
     };
     window.addEventListener("keydown", keys);
@@ -672,14 +758,26 @@ function App() {
     )
       dialog("");
   }, [a.hideHistory, modal]);
-  const groups = new Map<string, Entry[]>();
-  for (const t of a.hideHistory ? [] : a.list) {
+  const scope = unified ? queue!.pair.filter(verified) : [a];
+  const search = unified ? deskSearch : a.search;
+  const groups = new Map<
+    string,
+    { dir: string; items: { t: Entry; v: Account }[] }
+  >();
+  const history = scope.flatMap((v) =>
+    (v.hideHistory ? [] : v.list).map((t) => ({ v, t })),
+  );
+  if (unified) history.sort((x, y) => y.t.updatedAt - x.t.updatedAt);
+  for (const { v, t } of history) {
     if (
-      !(title(t) + " " + t.cwd).toLowerCase().includes(a.search.toLowerCase())
+      !(title(t) + " " + t.cwd + " " + v.profile.name)
+        .toLowerCase()
+        .includes(search.toLowerCase())
     )
       continue;
-    if (!groups.has(t.cwd)) groups.set(t.cwd, []);
-    groups.get(t.cwd)!.push(t);
+    const group = normalize(t.cwd || "");
+    if (!groups.has(group)) groups.set(group, { dir: t.cwd, items: [] });
+    groups.get(group)!.items.push({ v, t });
   }
   async function choose(v: Account = a) {
     const chat = v.chat;
@@ -697,6 +795,11 @@ function App() {
       return;
     if (chat.id && sameProject(dir, chat.dir)) {
       focusInput(v);
+      return;
+    }
+    if (unified && chat.id) {
+      if (confirm("切换项目将进入统一工作台。原会话和草稿会保留，确定切换？"))
+        newTask(dir);
       return;
     }
     requestProject(v, dir, false);
@@ -774,6 +877,16 @@ function App() {
     dialog("");
     if (v.ready || v.occupied) return;
     if (verify || !v.needsLogin) await v.connect();
+    if (
+      seq === intent.current &&
+      queue?.ready &&
+      queue.pair.includes(v) &&
+      !v.chat.id &&
+      !v.chat.draft &&
+      !v.occupied &&
+      !v.failedOpen
+    )
+      setDeskOpen(true);
     if (seq === intent.current && v.needsLogin && accounts.has(v.key))
       manage(v, true);
   }
@@ -893,7 +1006,7 @@ function App() {
       return;
     if (
       !confirm(
-        "移除账号并清除该标签的本机草稿、项目绑定、任务历史和用量？本地 Codex 文件将保留。",
+        "移除账号并清除该标签的本机草稿、接力记录、项目绑定、任务历史和用量？本地 Codex 文件将保留。",
       )
     )
       return;
@@ -970,6 +1083,7 @@ function App() {
     void v.open(entry);
   }
   function teamView(run: TeamRun) {
+    setDeskOpen(false);
     intent.current++;
     if (!split) panelBeforeSplit.current = panel;
     setPair([run.spec.lead.key, run.spec.peer.key]);
@@ -992,13 +1106,36 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 25</span>
+        <span className="alpha">Alpha 26</span>
         <div className="grow" />
+        <button
+          className="dispatchSwitch"
+          aria-label="自动分发"
+          aria-pressed={!!queue?.ready}
+          title={
+            queue?.ready
+              ? "查看统一工作台 · 设置关联账号"
+              : "关联账号并自动分发新任务"
+          }
+          onClick={() => {
+            if (queue?.ready && !desk) link(queue.pair);
+            else dialog("自动分发");
+          }}
+        >
+          <Route />
+          <span>
+            {queue?.ready ? (desk ? "分发已开" : "统一工作台") : "自动分发"}
+          </span>
+          {!!queue?.waiting.length && <b>{queue.waiting.length}</b>}
+        </button>
         <button
           className="teamButton"
           aria-label="双账号协作"
           title={job?.phase ?? "双账号协作"}
-          onClick={() => dialog("双账号协作")}
+          onClick={() => {
+            setTeamDir(undefined);
+            dialog("双账号协作");
+          }}
         >
           <UsersRound />
           <span>
@@ -1238,20 +1375,29 @@ function App() {
           )}
           <button
             className="new"
-            disabled={!a.ready || a.occupied}
+            disabled={!unified && (!a.ready || a.occupied)}
             onClick={() => {
+              if (unified) return newTask(desk ? queue!.draft.dir : c.dir);
               a.fresh(c.dir);
               hideDrawer();
               focusInput(a);
             }}
           >
             <Plus />
-            新会话<kbd>Ctrl N</kbd>
+            {unified ? "新任务" : "新会话"}
+            <kbd>Ctrl N</kbd>
           </button>
+          {unified && queue!.dirty && !desk && (
+            <button className="queueShortcut" onClick={() => setDeskOpen(true)}>
+              <Route /> {queue!.draft.text.trim() ? "新任务草稿" : ""}
+              {!!queue!.waiting.length && "等待队列 " + queue!.waiting.length}
+            </button>
+          )}
           {a.ready && a.hasUnassignedDraft && (
             <button
               disabled={a.occupied}
               onClick={() => {
+                setDeskOpen(false);
                 a.fresh("");
                 hideDrawer();
                 focusInput(a);
@@ -1266,46 +1412,55 @@ function App() {
             <input
               placeholder="搜索会话或项目"
               disabled={a.hideHistory}
-              value={a.hideHistory ? "" : a.search}
+              value={a.hideHistory ? "" : search}
               onChange={(e) => {
-                a.search = e.target.value;
+                if (unified) setDeskSearch(e.target.value);
+                else a.search = e.target.value;
                 changed();
               }}
             />
           </label>
           <div className="label">
-            项目与会话
+            {unified ? "两个账号的会话" : "项目与会话"}
             <button
               title="重新同步全部已加载的会话页"
-              disabled={!a.ready || a.loading}
-              onClick={() => a.refresh()}
+              disabled={!a.ready || scope.some((v) => v.loading)}
+              onClick={() => scope.forEach((v) => void v.refresh())}
             >
               <RefreshCw className={a.loading ? "spin" : ""} />
             </button>
           </div>
           <div className="tree">
-            {a.ready &&
-              a.unlistedDrafts.map((draft) => (
+            {scope.filter(verified).flatMap((v) =>
+              v.unlistedDrafts.map((draft) => (
                 <button
-                  key={draft.id || draft.dir}
+                  key={JSON.stringify([v.key, draft.id, draft.dir])}
                   title={draft.dir}
                   className="thread"
-                  disabled={a.occupied}
+                  disabled={v.occupied}
                   onClick={() => {
-                    a.restoreDraft(draft);
-                    hideDrawer();
-                    focusInput(a);
+                    flushSync(() => {
+                      select(v.key);
+                      v.restoreDraft(draft);
+                      hideDrawer();
+                    });
+                    focusInput(v);
                   }}
                 >
-                  <Pencil />
+                  {unified ? (
+                    <b className="threadOwner">{letter(v)}</b>
+                  ) : (
+                    <Pencil />
+                  )}
                   <span>
                     {draft.pendingCheck ? "待核对" : "草稿"} · {base(draft.dir)}{" "}
                     · {draft.draft.slice(0, 28)}
                   </span>
                 </button>
-              ))}
-            {[...groups].map(([dir, items]) => (
-              <div key={dir}>
+              )),
+            )}
+            {[...groups].map(([group, { dir, items }]) => (
+              <div key={group}>
                 <div className="folder">
                   <button
                     title={dir}
@@ -1327,26 +1482,48 @@ function App() {
                   </button>
                   <button
                     title="在该项目新建"
-                    disabled={a.occupied}
-                    onClick={() => requestProject(a, dir, true)}
+                    disabled={!unified && a.occupied}
+                    onClick={() =>
+                      unified ? newTask(dir) : requestProject(a, dir, true)
+                    }
                   >
                     <Plus />
                   </button>
                 </div>
                 {!collapsed.includes(dir) &&
-                  items.map((t) => (
+                  items.map(({ v, t }) => (
                     <button
-                      key={t.id}
-                      disabled={a.occupied || a.nativeOpening}
-                      title={title(t)}
-                      className={"thread " + (t.id === c.id ? "active" : "")}
+                      key={JSON.stringify([v.key, t.id])}
+                      disabled={
+                        (v.occupied && (!unified || v.chat.id !== t.id)) ||
+                        v.nativeOpening
+                      }
+                      title={
+                        unified
+                          ? v.profile.name +
+                            " · " +
+                            title(t) +
+                            " · " +
+                            t.id.slice(-6)
+                          : title(t)
+                      }
+                      className={
+                        "thread " +
+                        (!desk && v === a && t.id === c.id ? "active" : "")
+                      }
                       onClick={() => {
                         hideDrawer();
-                        void a.open(t);
+                        if (unified) {
+                          intent.current++;
+                          select(v.key);
+                          if (v.occupied) return;
+                        }
+                        void v.open(t);
                       }}
                     >
+                      {unified && <b className="threadOwner">{letter(v)}</b>}
                       <span>
-                        {a.cache.get(t.id)?.draft ? "✎ " : ""}
+                        {v.cache.get(t.id)?.draft ? "✎ " : ""}
                         {title(t)}
                       </span>
                       <small>
@@ -1366,20 +1543,38 @@ function App() {
                   ? "正在读取会话"
                   : !a.ready
                     ? "连接后显示项目与历史"
-                    : a.search
+                    : search
                       ? "未找到匹配的会话"
                       : "暂无会话"}
               </div>
             )}
-            {a.cursor && (
-              <button disabled={a.loading} onClick={() => a.refresh(true)}>
+            {scope.some((v) => v.cursor) && (
+              <button
+                disabled={scope.some((v) => v.loading)}
+                onClick={() =>
+                  scope.forEach((v) => {
+                    if (v.cursor) void v.refresh(true);
+                  })
+                }
+              >
                 加载更多
               </button>
             )}
           </div>
           <button
-            disabled={!a.ready || a.occupied}
-            onClick={() => void choose()}
+            disabled={!unified && (!a.ready || a.occupied)}
+            onClick={async () => {
+              if (!unified) return void choose();
+              const seq = ++intent.current;
+              const dir = await pick();
+              if (
+                dir &&
+                intent.current === seq &&
+                queueRef.current === queue &&
+                queue?.intact
+              )
+                newTask(dir);
+            }}
           >
             <FolderPlus />
             打开项目<kbd>Ctrl O</kbd>
@@ -1394,49 +1589,81 @@ function App() {
         />
       )}
       <div className="workspaces">
-        {(split ? pair.map((id) => accounts.get(id)!) : [a]).map((v) => (
-          <Workspace
-            key={v.key}
-            account={v}
-            all={all}
-            active={a === v}
-            split={split}
+        {desk && queue ? (
+          <DispatchDesk
+            queue={queue}
+            open={(v) => void enter(v)}
+            manage={() => dialog("自动分发")}
             blocked={!!modal}
-            panel={panel}
-            show={show}
-            enter={enter}
-            inputMap={inputs.current}
-            switchPane={(other) => {
-              if (pair.includes(other.key)) setPair([...pair].reverse());
-              void enter(other);
-            }}
-            activate={() => {
-              if (v !== a) {
-                intent.current++;
-                select(v.key);
+            sidebar={() => show(!panel)}
+            collaborate={() => {
+              if (job?.active) {
+                dialog("双账号协作");
+                return;
               }
-            }}
-            warning={
-              v === a ? (cleanupPending ? cleanupWarning : config.warning) : ""
-            }
-            retryCleanup={v === a && cleanupPending ? retryCleanup : undefined}
-            clearWarning={() => {
-              config.warning = "";
-              changed();
-            }}
-            bindName={projectOwner(v.chat.dir)?.profile.name ?? ""}
-            choose={() => void choose(v)}
-            limits={limits}
-            dialog={(name) => {
-              intent.current++;
-              select(v.key);
-              if (name === "添加账号") return manage();
-              if (name === "项目账号")
-                setOwner(links.get(v.chat.dir) ?? v.profile.ownerHash ?? "");
-              dialog(name);
+              if (
+                (job || (teamGoal && teamGoal !== queue.draft.text)) &&
+                !confirm("替换当前协作面板中的内容？已保存的历史会话将保留。")
+              )
+                return;
+              setJob(undefined);
+              setTeamDir(queue.draft.dir);
+              editGoal(queue.draft.text);
+              dialog("双账号协作");
             }}
           />
-        ))}
+        ) : (
+          (split ? pair.map((id) => accounts.get(id)!) : [a]).map((v) => (
+            <Workspace
+              key={v.key}
+              account={v}
+              queue={queue?.pair.includes(v) ? queue : undefined}
+              all={all}
+              active={a === v}
+              split={split}
+              blocked={!!modal}
+              panel={panel}
+              show={show}
+              enter={enter}
+              inputMap={inputs.current}
+              switchPane={(other) => {
+                if (pair.includes(other.key)) setPair([...pair].reverse());
+                void enter(other);
+              }}
+              activate={() => {
+                if (v !== a) {
+                  intent.current++;
+                  select(v.key);
+                }
+              }}
+              warning={
+                v === a
+                  ? cleanupPending
+                    ? cleanupWarning
+                    : config.warning
+                  : ""
+              }
+              retryCleanup={
+                v === a && cleanupPending ? retryCleanup : undefined
+              }
+              clearWarning={() => {
+                config.warning = "";
+                changed();
+              }}
+              bindName={projectOwner(v.chat.dir)?.profile.name ?? ""}
+              choose={() => void choose(v)}
+              limits={limits}
+              dialog={(name) => {
+                intent.current++;
+                select(v.key);
+                if (name === "添加账号") return manage();
+                if (name === "项目账号")
+                  setOwner(links.get(v.chat.dir) ?? v.profile.ownerHash ?? "");
+                dialog(name);
+              }}
+            />
+          ))
+        )}
       </div>
       {modal && (
         <div
@@ -1466,10 +1693,19 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal === "双账号协作" ? (
+            {modal === "自动分发" ? (
+              <LinkPanel
+                all={all}
+                active={a}
+                queue={queue}
+                apply={link}
+                manage={overview}
+              />
+            ) : modal === "双账号协作" ? (
               <TeamPanel
                 active={a}
-                pair={pair}
+                pair={unified ? queue!.pair.map((v) => v.key) : pair}
+                initialDir={teamDir}
                 job={job}
                 goal={teamGoal}
                 edit={editGoal}
@@ -1478,7 +1714,16 @@ function App() {
                   if (job?.active) return;
                   setJob(run);
                   editGoal("");
-                  teamView(run);
+                  if (unified && queue) {
+                    if (
+                      teamDir &&
+                      queue.draft.text === run.spec.goal &&
+                      queue.draft.dir === run.spec.dir
+                    )
+                      queue.draft = blank(teamDir);
+                    select(run.spec.lead.key);
+                    dialog("");
+                  } else teamView(run);
                   void run.start().then(() => {
                     if (run.phase === "未启动")
                       dialog((current) => current || "双账号协作");

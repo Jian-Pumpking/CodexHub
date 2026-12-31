@@ -84,10 +84,12 @@ export function QuotaNotice({
   account: a,
   limits,
   enter,
+  relayHint,
 }: {
   account: Account;
   limits: Limits;
   enter: (v: Account) => void;
+  relayHint?: string;
 }) {
   const level = quotaLevel(a, limits.warning, limits.critical);
   const other = a.quotaBlocked ? alternative(a) : undefined;
@@ -98,7 +100,9 @@ export function QuotaNotice({
         <>
           <strong>额度已用完</strong>
           <Countdown seconds={a.usage.resetAt} />
-          {other ? (
+          {relayHint ? (
+            <span>{relayHint}</span>
+          ) : other ? (
             <button onClick={() => enter(other)}>
               切换到 {other.profile.name} · {other.quota}%
             </button>

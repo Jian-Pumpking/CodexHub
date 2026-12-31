@@ -1,0 +1,179 @@
+.dispatchSwitch[aria-pressed="true"],
+.queueShortcut,
+.threadOwner {
+  color: var(--accent);
+  background: var(--soft);
+}
+.dispatchSwitch b {
+  min-width: 18px;
+  font-size: 12px;
+}
+.dispatchForm {
+  display: grid;
+  gap: 16px;
+}
+.dispatchForm label {
+  justify-content: space-between;
+}
+.dispatchForm select {
+  max-width: 70%;
+  border: 1px solid var(--line);
+  padding: 8px;
+  border-radius: 9px;
+}
+.dispatchForm p {
+  margin: 0;
+}
+.dispatchBody {
+  width: min(740px, 92%);
+  margin: clamp(16px, 12vh, 125px) auto 30px;
+}
+.dispatchBody h2 {
+  font-size: 26px;
+  margin: 0 0 6px;
+}
+.dispatchBody p {
+  color: var(--muted);
+  margin: 0 0 20px;
+}
+.dispatchBody small,
+.dispatchActions span {
+  color: var(--muted);
+  font-size: 12px;
+  display: block;
+}
+.dispatchBody .composer {
+  margin: 18px 0 10px;
+}
+.dispatchBody textarea {
+  min-height: 100px;
+  resize: vertical;
+  max-height: 35vh;
+}
+.dispatchPair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.dispatchPair button {
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  text-align: left;
+  gap: 12px;
+}
+.dispatchPair b,
+.threadOwner {
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--accent);
+}
+.dispatchPair button:last-child b {
+  color: var(--jade);
+  background: color-mix(in srgb, var(--jade) 10%, transparent);
+}
+.threadOwner {
+  font-size: 11px;
+  padding: 1px 5px;
+}
+.thread:has(.threadOwner) {
+  padding-left: 9px;
+  gap: 6px;
+}
+.dispatchPair span,
+.dispatchWaiting span,
+.dispatchActions span {
+  flex: 1;
+  min-width: 0;
+}
+.dispatchPair strong,
+.dispatchWaiting strong,
+.dispatchActions span,
+.dispatchTools button span {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dispatchTools,
+.dispatchActions {
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.dispatchTools label,
+.dispatchTools button,
+.dispatchActions label {
+  padding: 6px;
+  background: var(--side);
+  border-radius: 8px;
+  max-width: 30%;
+  min-width: 0;
+  gap: 4px;
+}
+.dispatchTools svg,
+.dispatchActions svg {
+  width: 15px;
+  flex: none;
+}
+.dispatchActions {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.dispatchActions label {
+  color: var(--accent);
+  background: var(--soft);
+}
+.dispatchWaiting {
+  margin-top: 24px;
+}
+.dispatchWaiting .tools {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.dispatchWaiting small {
+  overflow-wrap: anywhere;
+}
+.relayBar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 8px;
+}
+.relayBar span {
+  overflow-wrap: anywhere;
+}
+.relayBar button {
+  color: var(--accent);
+  padding: 4px 8px;
+  max-width: 45%;
+  overflow: hidden;
+}
+.relayBar .relaySwitch {
+  background: var(--soft);
+}
+@media (max-width: 1180px) {
+  .brandBar .dispatchSwitch span {
+    display: none;
+  }
+}
+@media (max-width: 960px) {
+  .brandBar {
+    gap: 2px;
+  }
+  .brandBar .alpha {
+    display: none;
+  }
+}
+@media (max-height: 740px) {
+  .dispatchBody {
+    margin-top: 20px;
+  }
+  .dispatchBody textarea {
+    min-height: 76px;
+  }
+}

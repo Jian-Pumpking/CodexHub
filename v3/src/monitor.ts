@@ -45,6 +45,7 @@ export function elapsed(ms: number) {
   return parts.map((n) => String(n).padStart(2, "0")).join(":");
 }
 export class TurnMonitor {
+  ephemeral = false;
   outcome?: Outcome;
   duration?: number;
   plan: Step[] = [];

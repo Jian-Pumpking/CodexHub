@@ -1,4 +1,4 @@
-//! Only protect Codex Hub draft records, scoped to the Windows user and
+//! Only protect Codex Hub drafts and relay records, scoped to the Windows user and
 //! verified profile fingerprint. This is not an arbitrary DPAPI interface.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::ptr::{null, null_mut};
@@ -37,7 +37,7 @@ fn valid_row(data: &str) -> bool {
         })
 }
 
-fn crypt(owner: &str, data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+fn crypt(owner: &str, data: &[u8], seal: bool, kind: &str) -> Result<Vec<u8>, String> {
     if owner.len() != 64
         || !owner.bytes().all(|c| c.is_ascii_hexdigit())
         || data.is_empty()
@@ -45,7 +45,7 @@ fn crypt(owner: &str, data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
     {
         return Err(ERROR.into());
     }
-    let label = format!("com.codexhub.desktop3/draft/1/{owner}");
+    let label = format!("com.codexhub.desktop3/{kind}/1/{owner}");
     let blob = |b: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: b.len() as u32,
         pbData: b.as_ptr().cast_mut(),
@@ -94,7 +94,7 @@ pub fn protect_draft(owner: String, data: String) -> Result<String, String> {
     if !valid_row(&data) {
         return Err(ERROR.into());
     }
-    let bytes = crypt(&owner, data.as_bytes(), true)?;
+    let bytes = crypt(&owner, data.as_bytes(), true, "draft")?;
     Ok(format!("{PREFIX}{}", STANDARD.encode(bytes)))
 }
 
@@ -106,8 +106,55 @@ pub fn restore_draft(owner: String, sealed: String) -> Result<String, String> {
     let bytes = STANDARD
         .decode(sealed.strip_prefix(PREFIX).ok_or(ERROR)?)
         .map_err(|_| ERROR)?;
-    let raw = String::from_utf8(crypt(&owner, &bytes, false)?).map_err(|_| ERROR)?;
+    let raw = String::from_utf8(crypt(&owner, &bytes, false, "draft")?).map_err(|_| ERROR)?;
     if !valid_row(&raw) {
+        return Err(ERROR.into());
+    }
+    Ok(raw)
+}
+
+const RELAY_PREFIX: &str = "hub26.";
+fn valid_relay(data: &str) -> bool {
+    if data.len() > MAX {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    v.as_object().is_some_and(|obj| obj.len() == 3)
+        && v["thread"].as_str().is_some_and(|s| !s.is_empty())
+        && v["dir"].as_str().is_some_and(|s| !s.is_empty())
+        && v["rows"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|row| {
+                    row.as_object().is_some_and(|obj| obj.len() == 6)
+                        && ["id", "after", "source", "question", "answer"]
+                            .iter()
+                            .all(|k| row[*k].is_string())
+                        && row["at"].is_u64()
+                })
+        })
+}
+
+#[tauri::command]
+pub fn protect_relay(owner: String, data: String) -> Result<String, String> {
+    if !valid_relay(&data) {
+        return Err(ERROR.into());
+    }
+    let bytes = crypt(&owner, data.as_bytes(), true, "relay")?;
+    Ok(format!("{RELAY_PREFIX}{}", STANDARD.encode(bytes)))
+}
+
+#[tauri::command]
+pub fn restore_relay(owner: String, sealed: String) -> Result<String, String> {
+    if sealed.len() > MAX * 3 {
+        return Err(ERROR.into());
+    }
+    let bytes = STANDARD
+        .decode(sealed.strip_prefix(RELAY_PREFIX).ok_or(ERROR)?)
+        .map_err(|_| ERROR)?;
+    let raw = String::from_utf8(crypt(&owner, &bytes, false, "relay")?).map_err(|_| ERROR)?;
+    if !valid_relay(&raw) {
         return Err(ERROR.into());
     }
     Ok(raw)
@@ -116,6 +163,17 @@ pub fn restore_draft(owner: String, sealed: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_records_are_separate_from_drafts_and_other_owners() {
+        let owner = "ab".repeat(32);
+        let data=serde_json::json!({"thread":"origin","dir":"work","rows":[{"id":"run","after":"first","at":101,"question":"接力问题","answer":"答复","source":"B"}]}).to_string();
+        let sealed = protect_relay(owner.clone(), data.clone()).unwrap();
+        assert!(!sealed.contains("接力问题"));
+        assert!(restore_relay("de".repeat(32), sealed.clone()).is_err());
+        assert!(restore_draft(owner.clone(), sealed.replace(RELAY_PREFIX, PREFIX)).is_err());
+        assert_eq!(restore_relay(owner.clone(), sealed).unwrap(), data);
+        assert!(protect_relay(owner, "{}".into()).is_err());
+    }
     #[test]
     fn drafts_round_trip_only_with_the_same_owner() {
         let a = "ab".repeat(32);

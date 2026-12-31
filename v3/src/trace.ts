@@ -1,6 +1,6 @@
 // Persist only projected fields. Never pass a whole request, response or Error
 // into storage, even for unsuccessful RPCs.
-export const hubVersion = "3.0.0-alpha.25";
+export const hubVersion = "3.0.0-alpha.26";
 type Fields = {
   method?: string;
   request?: number;
@@ -25,6 +25,7 @@ const methods = new Set([
   "thread/fork",
   "thread/list",
   "thread/read",
+  "thread/unsubscribe",
   "turn/start",
   "turn/interrupt",
   "windowsSandbox/readiness",
@@ -55,6 +56,8 @@ const statuses = new Set([
   "focused",
   "isolated",
   "blocked",
+  "auto",
+  "manual",
 ]);
 function project(v: Fields): Fields {
   return {
@@ -78,6 +81,9 @@ function project(v: Fields): Fields {
 }
 type Row = Fields & { time: number; trace: string; event: string };
 const events = [
+  "dispatch",
+  "relay",
+  "relay_result",
   "open",
   "native_window",
   "skydive",
