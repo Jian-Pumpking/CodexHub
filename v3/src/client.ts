@@ -95,6 +95,7 @@ export type Message = {
   failure?: string;
   streaming?: boolean;
   commentary?: boolean;
+  incomplete?: boolean;
 };
 export const updates = new EventTarget();
 export const changed = () => updates.dispatchEvent(new Event("update"));
@@ -319,6 +320,33 @@ function promptText(item: Packet) {
   return item.content
     .map((v: Packet) => (v.type === "text" ? v.text : "[附件]"))
     .join("\n");
+}
+
+// Match the exact ordered text and role at each native turn boundary.
+// A matching tail alone cannot establish what will be sent to the peer.
+function matchesRelayHistory(c: Conversation, turns: Packet[]) {
+  let i = 0;
+  const ends = c.messageEnds.entries();
+  for (const turn of turns) {
+    const entry = ends.next().value;
+    if (!entry || entry[0] !== turn.id) return false;
+    for (const item of turn.items) {
+      if (item.type !== "agentMessage" && item.type !== "userMessage") continue;
+      const m = c.messages[i++];
+      const agent = item.type === "agentMessage";
+      if (
+        !m ||
+        m.streaming ||
+        m.role !== (agent ? "assistant" : "user") ||
+        m.text !== (agent ? item.text : promptText(item)) ||
+        !!m.commentary !== (agent && item.phase === "commentary") ||
+        !!m.incomplete !== (turn.status !== "completed")
+      )
+        return false;
+    }
+    if (entry[1] !== i) return false;
+  }
+  return i === c.messages.length && ends.next().done;
 }
 
 export class Conversation {
@@ -1099,6 +1127,7 @@ export class Account {
   get sendBlocked() {
     return !!this.team || !!this.relayPeer || this.dispatchBlocked;
   }
+  readingHistory = false;
   get routingHold() {
     return (
       this.applyingDraftSettings ||
@@ -1575,6 +1604,9 @@ export class Account {
     }
     this.checkDeferred(this.chat);
     for (const c of new Set([this.chat, ...this.cache.values()])) {
+      // The owner connection may disappear before the temporary worker
+      // stops. Only endRelay can release the original conversation then.
+      if (this.relayPeer && c === this.chat) continue;
       this.releaseThread(c, true);
     }
     this.epoch = "";
@@ -1591,6 +1623,7 @@ export class Account {
     this.restarting = false;
     this.ready = false;
     this.busy = false;
+    this.readingHistory = false;
     this.loading = false;
     this.queuedRefresh = false;
     this.models = [];
@@ -2028,6 +2061,7 @@ export class Account {
     // Keep the target locked even if a disconnect invalidates this read's epoch.
     this.failedOpen = { ...e };
     this.busy = true;
+    this.readingHistory = true;
     this.doing = "读取会话";
     this.error = "";
     changed();
@@ -2045,6 +2079,7 @@ export class Account {
       const existing = this.cache.get(e.id);
       const transfer = !!(
         existing?.draft &&
+        !existing.relayUnsaved &&
         existing.dir &&
         !existing.pendingCheck &&
         !existing.needsHistorySync &&
@@ -2069,6 +2104,7 @@ export class Account {
         this.error = "打开会话失败。" + explain(err).message;
     } finally {
       if (epoch === this.epoch) {
+        this.readingHistory = false;
         this.busy = false;
         changed();
       }
@@ -2076,6 +2112,8 @@ export class Account {
   }
   private applyHistory(e: Entry, thread: Packet, transfer = false) {
     const c = this.cache.get(e.id) || new Conversation(thread.cwd);
+    if (c.relayUnsaved && (!thread.cwd || !sameProject(thread.cwd, c.dir)))
+      throw Error("接力答复尚未保存，不能转移会话目录。请先重试保存。");
     if (
       c.pendingCheck &&
       (!thread.cwd || !sameProject(thread.cwd, c.pendingCheck.dir))
@@ -2152,11 +2190,14 @@ export class Account {
             role: "assistant",
             text: item.text,
             id: item.id,
+            ...(item.phase === "commentary" && { commentary: true }),
+            ...(t.status !== "completed" && { incomplete: true }),
           });
         if (item.type === "userMessage")
           c.messages.push({
             role: "user",
             failure,
+            ...(t.status !== "completed" && { incomplete: true }),
             text: promptText(item),
           });
       }
@@ -2619,6 +2660,7 @@ export class Account {
     if (
       this.team ||
       this.relayPeer ||
+      this.chat.relayUnsaved ||
       !expectedId ||
       expectedId !== this.chat.id
     )
@@ -2676,6 +2718,7 @@ export class Account {
       tail.id !== c.boundary?.last ||
       t.turns.length !== c.boundary?.count ||
       c.changedTail(tail) ||
+      !matchesRelayHistory(c, t.turns) ||
       t.turns.some(
         (v: Packet) =>
           !v.id || !c.seenTurn(v.id) || !Object.hasOwn(outcomes, v.status),
@@ -2692,6 +2735,7 @@ export class Account {
     if (this.relayPeer !== peer) return;
     this.releaseThread(c);
     this.relayPeer = undefined;
+    if (!this.ready) c.requireSync();
     this.doing = "";
     this.busy = false;
     this.saveDrafts();
@@ -3051,6 +3095,7 @@ export class Account {
           c.name = text.trim().slice(0, 52);
         } else if (method === "thread/fork") {
           const original = Object.assign(new Conversation(c.dir), c, {
+            messageEnds: new Map(c.messageEnds),
             draft: "",
             attached: false,
             model: "",
@@ -3071,6 +3116,7 @@ export class Account {
           c.task = undefined;
         }
         if (freshThread || copy) {
+          if (copy) c.messageEnds.clear();
           c.needsHistorySync = false;
           c.tailStart = c.tailStatus = undefined;
           c.firstTurnUnused =
@@ -3547,7 +3593,11 @@ export class Account {
           this.team.answer = { turnId: turn.id, text: answer };
         observer?.(turn.status, c.task, answer);
       }
-    } else observer?.(turn.status, c.task);
+    } else {
+      if (c.tailStart !== undefined && c.tailStart >= 0)
+        for (const m of c.messages.slice(c.tailStart)) m.incomplete = true;
+      observer?.(turn.status, c.task);
+    }
     for (const m of c.messages) m.streaming = false;
     this.submitted = this.turnError = undefined;
     this.turn = this.doing = "";

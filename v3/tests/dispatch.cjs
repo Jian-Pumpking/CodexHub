@@ -64,6 +64,263 @@ async function shot(page, tag) {
 }
 module.exports = async (check) => {
   await check(
+    "background cleanup does not rotate an idle account needed for a waiting writer",
+    async ({ page }) => {
+      await page.clock.install();
+      await page.reload();
+      await setupPair(page);
+
+      await page.getByLabel("选择任务项目").click();
+      await write(page, "first");
+      await page.waitForFunction(() => window.round.a === 1);
+      await complete(page, "a", "done");
+      await page.getByText("done", { exact: true }).waitFor();
+      await page.keyboard.press("Control+n");
+      await page.getByLabel("分发方式").selectOption("b");
+      await page.getByLabel("任务权限").selectOption("write");
+      await write(page, "hold writer");
+      await page.waitForFunction(() => window.round.b === 1);
+      await page.keyboard.press("Control+n");
+      await page.getByLabel("分发方式").selectOption("a");
+      await page.getByLabel("任务权限").selectOption("write");
+      await write(page, "waiting writer");
+      await page.locator(".dispatchWaiting").waitFor();
+      await page.evaluate(() =>
+        Object.defineProperty(document, "hasFocus", { value: () => false }),
+      );
+      await page.clock.fastForward(135000);
+      await complete(page, "b", "ready");
+      await page.waitForFunction(() => window.round.a === 2);
+      assert.deepEqual(
+        (await calls(page)).map((v) => v.key),
+        ["a", "b", "a"],
+      );
+      assert.equal((await calls(page, "initialize")).length, 2);
+    },
+  );
+  const startRelay = async (page) => {
+    await page.locator(".thread").filter({ hasText: "A" }).last().click();
+    await page.locator(".thread.active").waitFor();
+    page.once("dialog", (d) => d.accept());
+    await page.locator(".relaySwitch").click();
+  };
+  await check(
+    "owner disconnection protects the original until the relay answer is committed",
+    async ({ page, another }) => {
+      await setupPair(page);
+      const other = await another();
+      await other.locator(".thread").last().click();
+      await other.locator(".thread.active").waitFor();
+      await other.fill("textarea", "keep this question");
+      await startRelay(page);
+      await write(page, "relay while owner offline");
+      await page.waitForFunction(() => window.round.b === 1);
+      const lock = other.getByText(/另一窗口正在处理此会话/);
+      await lock.waitFor();
+      await page.evaluate(() =>
+        window.notify("a", "hub/disconnected", { reason: "offline" }),
+      );
+      await page.getByText("查看执行账号").waitFor();
+      await other.locator("textarea").press("Enter");
+      await other.locator("textarea").press("Enter");
+      assert.ok(await lock.isVisible());
+      assert.equal((await calls(other)).length, 0);
+      await complete(page, "b", "worker answer");
+      await lock.waitFor({ state: "hidden" });
+      await other.getByText("worker answer", { exact: true }).waitFor();
+      assert.equal(await other.inputValue("textarea"), "keep this question");
+      assert.equal((await calls(page)).length, 1);
+      await page
+        .getByRole("button", { name: "重新连接", exact: true })
+        .first()
+        .click();
+      await page.getByText("worker answer", { exact: true }).waitFor();
+      assert.equal(await page.inputValue("textarea"), "");
+    },
+  );
+
+  await check(
+    "revoking in the other window freezes the queue and preserves both prompts",
+    async ({ page, another }) => {
+      await setupPair(page);
+      await page.getByLabel("选择任务项目").click();
+      for (const k of ["a", "b"]) {
+        await write(page, "busy " + k);
+        await page.waitForFunction((key) => window.round[key] === 1, k);
+        await page.keyboard.press("Control+n");
+      }
+      await write(page, "pending");
+      await page.locator(".dispatchWaiting").waitFor();
+      await page.fill("textarea", "unfinished");
+      const other = await another();
+      await other.locator(".dispatchSwitch").click();
+      await other.getByText("取消关联", { exact: true }).click();
+      await page.waitForFunction(() => localStorage.hubDispatch26 === "[]");
+      await page.locator('.dispatchSwitch[aria-pressed="false"]').waitFor();
+      await complete(page, "b", "B done");
+      await page.locator(".dispatchSwitch").click();
+      const recovery = page.locator(".dispatchForm textarea");
+      await recovery.last().waitFor();
+      assert.deepEqual(
+        await recovery.evaluateAll((rows) => rows.map((r) => r.value)),
+        ["unfinished", "pending"],
+      );
+      assert.equal((await calls(page)).length, 2);
+    },
+  );
+
+  await check(
+    "removing an idle partner cannot strand an unrelated pinned task",
+    async ({ page, another }) => {
+      await setupPair(page);
+      await page.getByLabel("选择任务项目").click();
+      await write(page, "hold A");
+      await page.waitForFunction(() => window.round.a === 1);
+      await page.keyboard.press("Control+n");
+      await page.getByLabel("分发方式").selectOption("a");
+      await write(page, "pinned A");
+      await page.locator(".dispatchWaiting").waitFor();
+      await page.fill("textarea", "unfinished");
+      async function removeB(pg) {
+        await pg.locator(".overviewButton").click();
+        await pg.locator('.accountBlock button[title="编辑"]').nth(1).click();
+        await pg.getByRole("button", { name: "移除", exact: true }).click();
+      }
+      await removeB(page);
+      await page.getByText(/关联组合还有未发任务/).waitFor();
+      await page.keyboard.press("Escape");
+      const other = await another();
+      other.once("dialog", (d) => d.accept());
+      await removeB(other);
+      await page.waitForFunction(
+        () => JSON.parse(localStorage.hubProfiles).length === 1,
+      );
+      await page.locator('.dispatchSwitch[aria-pressed="false"]').waitFor();
+      await page.locator(".dispatchSwitch").click();
+      await page.locator(".dispatchForm textarea").last().waitFor();
+      assert.deepEqual(
+        await page
+          .locator(".dispatchForm textarea")
+          .evaluateAll((rows) => rows.map((r) => r.value)),
+        ["unfinished", "pinned A"],
+      );
+    },
+  );
+
+  await check(
+    "opening the current directory by button or Ctrl+O only resumes the original",
+    async ({ page }) => {
+      await setupPair(page);
+      await page.locator(".thread").filter({ hasText: "A" }).first().click();
+      await page.locator(".thread.active").waitFor();
+      await page.keyboard.press("Control+o");
+      await page
+        .locator("aside button")
+        .filter({ hasText: "打开项目" })
+        .click();
+      await write(page, "resume");
+      await page.waitForFunction(() => window.round.a === 1);
+      assert.equal((await calls(page, "thread/start")).length, 0);
+      assert.equal((await calls(page, "thread/fork")).length, 0);
+      assert.equal(
+        (await calls(page, "thread/resume"))[0].params.threadId,
+        "same",
+      );
+      assert.equal((await calls(page))[0].params.threadId, "same");
+      await page.evaluate(() => (window.folder = "D:/elsewhere"));
+      page.once("dialog", (d) => d.accept());
+      await page.keyboard.press("Control+o");
+      await page.locator(".dispatchDesk").waitFor();
+      await write(page, "second project");
+      await page.waitForFunction(() => window.round.b === 1);
+      assert.equal(
+        (await calls(page, "thread/start"))[0].params.cwd,
+        "D:/elsewhere",
+      );
+    },
+  );
+
+  await check(
+    "changing workers clears an incompatible reasoning effort",
+    async ({ page }) => {
+      await page.evaluate(() => {
+        const dispatch = window.dispatch;
+        window.dispatch = (key, msg) => {
+          if (key === "a" && msg.result?.data?.[0]?.model === "test")
+            msg.result.data[0].supportedReasoningEfforts = [];
+          return dispatch(key, msg);
+        };
+      });
+      await setupPair(page);
+      await page.getByLabel("选择任务项目").click();
+      await page.getByLabel("任务模型").selectOption("test");
+      await page.getByLabel("任务推理强度").selectOption("high");
+      await page.getByLabel("分发方式").selectOption("a");
+      await write(page, "use current model");
+      await page.waitForFunction(() => window.round.a === 1);
+      assert.equal((await calls(page))[0].params.effort, undefined);
+      assert.equal((await calls(page))[0].params.model, "test");
+    },
+  );
+
+  await check(
+    "31 relay turns expand back to the native message, with usage and diff from the worker",
+    async ({ page }) => {
+      await setupPair(page);
+      await startRelay(page);
+      for (let i = 1; i <= 31; i++) {
+        await write(page, "q " + i);
+        await page.waitForFunction((n) => window.round.b === n, i);
+        if (i === 1) {
+          await page.evaluate(() => {
+            const threadId = window.actual,
+              turnId = "t1",
+              total = {
+                inputTokens: 1100,
+                cachedInputTokens: 400,
+                outputTokens: 300,
+                totalTokens: 1400,
+              };
+            window.notify("b", "thread/tokenUsage/updated", {
+              threadId,
+              turnId,
+              tokenUsage: { total, last: total, modelContextWindow: 10000 },
+            });
+            window.notify("b", "turn/diff/updated", {
+              threadId,
+              turnId,
+              diff: "worker diff",
+            });
+          });
+          await page.locator(".diffButton").click();
+          await page.getByText("worker diff", { exact: true }).waitFor();
+          await page.keyboard.press("Escape");
+          await page.locator(".metrics").click();
+          assert.match(await page.locator(".usageDetails").innerText(), /14%/);
+          await page.keyboard.press("Escape");
+        }
+        await complete(page, "b", "ans " + i);
+        await page.getByText("ans " + i, { exact: true }).waitFor();
+        await page.waitForFunction(() => {
+          const t = document.querySelector("textarea");
+          return t && !t.readOnly && !t.value;
+        });
+      }
+      await page.locator(".earlier").click();
+      await page
+        .locator(".messages")
+        .getByText("older", { exact: true })
+        .waitFor();
+      assert.equal(await page.locator(".earlier").count(), 0);
+      assert.equal(
+        (await calls(page, "thread/start")).filter(
+          (req) => req.params.ephemeral,
+        ).length,
+        31,
+      );
+    },
+  );
+  await check(
     "another window cannot send to the original while a peer is relaying",
     async ({ page, another }) => {
       await setupPair(page);

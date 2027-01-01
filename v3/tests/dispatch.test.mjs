@@ -59,7 +59,7 @@ mockIPC(
 );
 const { Account, accounts, listening, changed } =
   await import("../src/client.ts");
-const { DispatchQueue, canLink, restorePair, blank } =
+const { DispatchQueue, canLink, restorePair, blank, dispatchModels } =
   await import("../src/dispatch.ts");
 const {
   relay,
@@ -67,6 +67,7 @@ const {
   relayBook,
   relayBlock,
   timeline,
+  anchoredRows,
   recentContext,
   clearRelayData,
 } = await import("../src/relay.ts");
@@ -654,4 +655,194 @@ test("handoff shares only bounded conversation text and no unrelated drafts, fai
   b.busy = false;
   c.pendingCheck = {};
   assert.ok(relayBlock(a, b, q));
+});
+
+test("owner disconnect holds its lease until the confirmed peer result is saved", async () => {
+  const { c, book, choice } = await prepareRelay();
+  c.writable = true;
+  const run = relay(a, choice, book);
+  await tick();
+  let released = 0;
+  c.lease = {
+    release() {
+      released++;
+    },
+  };
+  a.receive({ method: "hub/disconnected", params: { reason: "offline" } });
+  await tick();
+  assert.equal(released, 0);
+  assert.equal(await a.connect(), false);
+  assert.equal(events("thread/start")[0].p.sandbox, "workspace-write");
+  assert.ok(b.turn && b.chat.ephemeral);
+  finish(b, "completed", "completed offline");
+  await run;
+  assert.equal(released, 1);
+  assert.equal(c.draft, "");
+  assert.equal(events("turn/start").length, 1);
+  assert.ok(!a.occupied && !b.occupied);
+  assert.equal(book.rows[0].answer, "completed offline");
+  assert.ok(data.has(book.key));
+  assert.ok(c.needsHistorySync);
+});
+
+test("no original content leaves while a pairing is revoked during allocation", async () => {
+  let stored = JSON.stringify(q.owners);
+  q = new DispatchQueue(
+    [a, b],
+    () => undefined,
+    () => stored,
+  );
+  intercept = ({ method }) => {
+    if (method === "thread/start") stored = "[]";
+  };
+  q.submit(request());
+  await tick();
+  assert.equal(events("thread/start").length, 1);
+  assert.equal(events("turn/start").length, 0);
+  assert.equal(a.chat.draft, "new task");
+  assert.equal(q.ready, false);
+});
+
+test("a revoked window cannot resume its old queue even after a matching re-link", async () => {
+  a.busy = b.busy = true;
+  q.submit(request("old"));
+  q.draft.text = "unsent";
+  q.revoke();
+  a.busy = b.busy = false;
+  q.drain();
+  assert.equal(q.intact, false);
+  assert.equal(q.draft.text, "unsent");
+  assert.equal(q.waiting[0].request.text, "old");
+  assert.equal(events("thread/start").length, 0);
+});
+
+test("loading history does not strand a pinned writer or let idle cleanup rotate its connection", async () => {
+  q.watch();
+  q.submit(request("first", { target: b.key, writable: true }));
+  await tick();
+  assert.ok(
+    q.submit(request("second", { target: a.key, writable: true })).queue,
+  );
+  assert.ok(q.holdsConnection(a) && q.holdsConnection(b));
+  await open(a);
+  await tick();
+  assert.equal(q.waiting[0].paused, "");
+  finish(b);
+  await tick();
+  assert.equal(q.waiting.length, 0);
+  assert.ok(!q.holdsConnection(a));
+  assert.deepEqual(
+    events("turn/start").map((v) => v.key),
+    ["b", "a"],
+  );
+});
+
+test("an idle peer may accept queued work only after a successful quota refresh", async () => {
+  q.watch();
+  q.submit(request("hold", { target: a.key }));
+  await tick();
+  b.quotaChecking = true;
+  assert.ok(q.submit(request("waiting")).queue);
+  await tick();
+  assert.equal(events("turn/start").length, 1);
+  b.quotaChecking = false;
+  b.usage.update({ primary: { usedPercent: 15 } }, true, true);
+  changed();
+  await tick();
+  assert.deepEqual(
+    events("turn/start").map((v) => v.key),
+    ["a", "b"],
+  );
+  assert.equal(q.waiting.length, 0);
+});
+
+test("an earlier native edit with an unchanged final turn stops relay before allocation", async () => {
+  const h = history();
+  h.turns.push({ ...structuredClone(h.turns[0]), id: "unchanged" });
+  intercept = ({ method, id }, v) => {
+    if (method !== "thread/read") return;
+    v.receive({ id, result: { thread: structuredClone(h) } });
+    return true;
+  };
+  const { c, choice, book } = await prepareRelay();
+  h.turns[0].items[1].text = "revised earlier message";
+  await relay(a, choice, book);
+  assert.ok(c.needsHistorySync);
+  assert.equal(events("thread/start").length, 0);
+  assert.equal(c.draft, "follow up");
+});
+
+test("history reload does not share commentary, failed replies, or interrupted prompts", async () => {
+  const h = history();
+  h.turns[0].items.unshift({
+    type: "agentMessage",
+    phase: "commentary",
+    text: "private progress",
+  });
+  for (const status of ["failed", "interrupted"])
+    h.turns.push({
+      id: status,
+      status,
+      items: [
+        {
+          type: "userMessage",
+          content: [{ type: "text", text: "partial prompt" }],
+        },
+        { type: "agentMessage", text: "partial answer" },
+      ],
+    });
+  intercept = ({ method, id }, v) => {
+    if (method !== "thread/read") return;
+    v.receive({ id, result: { thread: structuredClone(h) } });
+    return true;
+  };
+  const { choice, book } = await prepareRelay();
+  const work = relay(a, choice, book);
+  await tick();
+  const prompt = events("turn/start")[0].p.input[0].text;
+  assert.match(prompt, /answer for same/);
+  assert.doesNotMatch(prompt, /progress|partial/);
+  finish(b);
+  await work;
+});
+
+test("unsaved relay answers survive a fork attempt and a directory change", async () => {
+  const { c, choice, book } = await prepareRelay();
+  saveFails = true;
+  const work = relay(a, choice, book);
+  await tick();
+  finish(b, "completed", "preserved");
+  await work;
+  c.draft = "copy";
+  await a.sendCopy(c.id);
+  assert.equal(events("thread/fork").length, 0);
+  assert.throws(
+    () =>
+      a.applyHistory({ id: c.id }, { ...history(), cwd: "D:/different" }, true),
+    /接力答复/,
+  );
+  assert.equal(relayBook(a, c), book);
+  assert.equal(book.rows[0].answer, "preserved");
+  assert.ok(book.unsaved && c.relayUnsaved);
+});
+
+test("unanchored relay messages cannot supply the quote button", async () => {
+  const { c, choice, book } = await prepareRelay();
+  const work = relay(a, choice, book);
+  await tick();
+  finish(b);
+  await work;
+  assert.equal(anchoredRows(c, book).length, 1);
+  c.messageEnds.clear();
+  assert.equal(anchoredRows(c, book).length, 0);
+  assert.equal(timeline(c, book).length, c.messages.length);
+});
+
+test("dispatch combines model efforts and preserves per-account capabilities", () => {
+  a.models = [{ id: "test", efforts: ["high", "low"], recommended: "high" }];
+  b.models = [{ id: "test", efforts: ["low"], recommended: "low" }];
+  const choices = dispatchModels(q.pair, "");
+  assert.deepEqual(choices[0].efforts, ["high", "low"]);
+  assert.equal(choices[0].recommended, "");
+  assert.deepEqual(dispatchModels(q.pair, b.key)[0].efforts, ["low"]);
 });

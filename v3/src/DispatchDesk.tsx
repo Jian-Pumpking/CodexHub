@@ -13,7 +13,13 @@ import {
   X,
 } from "lucide-react";
 import { Account, base, changed, pick } from "./client";
-import { canLink, DispatchQueue, quotaReady, verified } from "./dispatch";
+import {
+  canLink,
+  DispatchQueue,
+  dispatchModels,
+  quotaReady,
+  verified,
+} from "./dispatch";
 import { letter, effortName } from "./Workspace";
 import { sameProject } from "./projects";
 import { status } from "./MonitorPanel";
@@ -33,20 +39,46 @@ export function LinkPanel({
   manage: () => void;
 }) {
   const options = all.filter((a) => !a.removedElsewhere && !a.bindingConflict);
-  const [first, setFirst] = useState(queue?.pair[0] ?? active);
+  const linked = queue?.intact ? queue : undefined;
+  const [first, setFirst] = useState(
+    linked?.pair[0] ?? (options.includes(active) ? active : options[0]),
+  );
   const [second, setSecond] = useState(
-    queue?.pair[1] ??
+    linked?.pair[1] ??
       options.find((a) => a !== first && a.ready) ??
       options.find((a) => a !== first),
   );
   const selected = [first, second];
   const ready = canLink(first, second);
-  const same = queue?.pair[0] === first && queue.pair[1] === second;
+  const same = linked?.pair[0] === first && linked.pair[1] === second;
   return (
     <div className="dispatchForm">
       <p>
         关联两个独立登录的账号。新任务自动交给其中一个执行，优先使用项目首选账号。任务和所选目录会发给执行账号。
       </p>
+      {queue && (!linked || (queue.dirty && !queue.ready)) && (
+        <div role="alert">
+          <p>
+            {linked
+              ? "关联账号未就绪，已暂停自动分发。"
+              : "原关联已失效，已停止自动分发。"}
+            {queue.dirty && "请复制待发内容后再更改关联。"}
+          </p>
+          {[queue.draft, ...queue.waiting.map((job) => job.request)].map(
+            (r, i) =>
+              r.text.trim() && (
+                <label key={i}>
+                  {i ? "排队任务 " + i : "新任务草稿"} · {r.dir}
+                  <textarea
+                    readOnly
+                    value={r.text}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </label>
+              ),
+          )}
+        </div>
+      )}
       {selected.map((a, i) => (
         <label key={i}>
           {i ? "第二个账号" : "第一个账号"}
@@ -135,13 +167,7 @@ export function DispatchDesk({
   const input = useRef<HTMLTextAreaElement>(null);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
-  const models = [
-    ...new Map(
-      queue.pair
-        .filter((a) => !r.target || a.key === r.target)
-        .flatMap((a) => a.models.map((m) => [m.id, m] as const)),
-    ).values(),
-  ];
+  const models = dispatchModels(queue.pair, r.target);
   const model = models.find((m) => m.id === r.model);
   const plan = queue.decide(r);
   const send = () => {
@@ -296,7 +322,7 @@ export function DispatchDesk({
                   ))}
                 </select>
               </label>
-              {model && !!model.efforts.length && (
+              {model && (!!model.efforts.length || !!r.effort) && (
                 <label>
                   <select
                     aria-label="任务推理强度"
@@ -307,6 +333,11 @@ export function DispatchDesk({
                     }}
                   >
                     <option value="">默认强度</option>
+                    {r.effort && !model.efforts.includes(r.effort) && (
+                      <option value={r.effort} disabled>
+                        {effortName(r.effort)}（不可用）
+                      </option>
+                    )}
                     {model.efforts.map((e) => (
                       <option key={e} value={e}>
                         {effortName(e)}
@@ -324,6 +355,10 @@ export function DispatchDesk({
                   value={r.target}
                   onChange={(e) => {
                     r.target = e.target.value;
+                    const next = dispatchModels(queue.pair, r.target).find(
+                      (m) => m.id === r.model,
+                    );
+                    if (!next?.efforts.includes(r.effort)) r.effort = "";
                     changed();
                   }}
                 >

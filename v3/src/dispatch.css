@@ -21,6 +21,17 @@
   padding: 8px;
   border-radius: 9px;
 }
+.dispatchForm [role="alert"] {
+  max-height: 32vh;
+  overflow: auto;
+}
+.dispatchForm textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  color: inherit;
+  background: transparent;
+}
 .dispatchForm p {
   margin: 0;
 }

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   Account,
+  accounts,
   Conversation,
   changed,
   updates,
@@ -166,13 +167,30 @@ export function relayBook(a: Account, c: Conversation, storage?: Storage) {
 
 // Never append locally stored relay text to the native thread's messages.
 // Positions refer to native turn IDs, never titles, dates or a guessed index.
+export function anchoredRows(c: Conversation, book: RelayBook) {
+  let cursor = 0;
+  return book.rows.filter((row) => {
+    const at = c.messageEnds.get(row.after);
+    if (at === undefined || at < cursor || at > c.messages.length) return false;
+    cursor = at;
+    return true;
+  });
+}
+export function relayWorker(a: Account) {
+  const worker = a.relayPeer;
+  return worker &&
+    verified(a) &&
+    verified(worker) &&
+    worker.team?.relay?.owner === a
+    ? worker
+    : undefined;
+}
 export function timeline(c: Conversation, book?: RelayBook): VisibleMessage[] {
   if (!book?.rows.length) return c.messages;
   const out: VisibleMessage[] = [];
   let cursor = 0;
-  for (const row of book.rows) {
-    const at = c.messageEnds.get(row.after);
-    if (at === undefined || at < cursor || at > c.messages.length) continue;
+  for (const row of anchoredRows(c, book)) {
+    const at = c.messageEnds.get(row.after)!;
     for (; cursor < at; cursor++) out.push(c.messages[cursor]);
     out.push(
       { role: "user", text: row.question, relay: row.source },
@@ -191,7 +209,14 @@ export function recentContext(messages: VisibleMessage[]) {
     i--
   ) {
     const m = messages[i];
-    if (m.failure || m.streaming || m.commentary || !m.text?.trim()) continue;
+    if (
+      m.incomplete ||
+      m.failure ||
+      m.streaming ||
+      m.commentary ||
+      !m.text?.trim()
+    )
+      continue;
     const text = m.text.slice(-left);
     left -= text.length;
     data.unshift({ role: m.role, text });
@@ -254,6 +279,10 @@ export function relayChoice(a: Account, b: Account, q: DispatchQueue) {
     id,
     b,
     q,
+    // Revocation or an offline owner blocks new sends, but does not
+    // invalidate a confirmed result already running under this worker.
+    sameWorker: () =>
+      verified(b) && b.epoch === other && b.profile.ownerHash === peer,
     valid: () =>
       q.ready &&
       q.pair.includes(a) &&
@@ -320,7 +349,10 @@ export async function relay(a: Account, choice: RelayChoice, book: RelayBook) {
     relay: { owner: a, prompt: "" },
   };
   const mine = () =>
-    verified(a) &&
+    accounts.get(a.key) === a &&
+    !a.hideHistory &&
+    !a.removedElsewhere &&
+    (verified(a) || (!a.ready && !a.epoch && a.relayPeer === b)) &&
     a.profile.ownerHash === book.owner &&
     a.chat === c &&
     c.id === book.thread &&
@@ -336,7 +368,7 @@ export async function relay(a: Account, choice: RelayChoice, book: RelayBook) {
     if (!(await a.reserveRelay(b, stable)) || !stable()) throw Error();
     const seen = book.rows;
     if (!(await book.read()) || !stable()) throw Error();
-    if (seen !== book.rows && book.rows.length)
+    if (seen !== book.rows && (book.rows.length || seen.length))
       throw Error("接力记录已有更新，请核对后再发送。");
     const context = recentContext(timeline(c, book));
     if (!context.length) throw Error("没有可核对的对话内容，已保留提问。");
@@ -363,7 +395,7 @@ export async function relay(a: Account, choice: RelayChoice, book: RelayBook) {
       check();
     });
     if (
-      !choice.valid() ||
+      !choice.sameWorker() ||
       !mine() ||
       seat.detached ||
       seat.interrupted ||
@@ -389,6 +421,10 @@ export async function relay(a: Account, choice: RelayChoice, book: RelayBook) {
       mine,
     );
     c.relayUnsaved = book.unsaved;
+    if (!a.ready && mine())
+      a.error = book.unsaved
+        ? "接力已完成，答复尚未保存。请先重连原账号并重试保存，勿重复提交。"
+        : "接力已完成，答复已加密保存。请重连原账号查看。";
     // A failed local write must not offer an executed prompt for resending.
     if (mine() && c.draftVersion === version) c.draft = "";
     success = true;

@@ -127,7 +127,7 @@ async function run() {
     const hello = await a.rpc("initialize", {
       clientInfo: {
         name: "codex_hub",
-        version: "3.0.0-alpha.26",
+        version: "3.0.0-alpha.27",
         title: "Codex Hub",
       },
     });

@@ -1,4 +1,11 @@
-import { Account, Conversation, accounts, changed, updates } from "./client.ts";
+import {
+  Account,
+  Conversation,
+  accounts,
+  changed,
+  updates,
+  type Model,
+} from "./client.ts";
 import { normalize, overlaps } from "./projects.ts";
 
 export const pairKey = "hubDispatch26";
@@ -67,6 +74,30 @@ export function supports(a: Account, r: Pick<Request, "model" | "effort">) {
   const model = a.models.find((m) => m.id === r.model);
   return !!model && (!r.effort || model.efforts.includes(r.effort));
 }
+// Show every selectable effort, without inheriting another account's
+// default when their capability lists differ.
+export function dispatchModels(pair: Account[], target: string) {
+  const byId = new Map<string, Model>();
+  for (const a of pair) {
+    if (target && a.key !== target) continue;
+    for (const m of a.models) {
+      const previous = byId.get(m.id);
+      byId.set(
+        m.id,
+        previous
+          ? {
+              ...previous,
+              efforts: [...new Set([...previous.efforts, ...m.efforts])],
+              recommended:
+                previous.recommended === m.recommended ? m.recommended : "",
+            }
+          : m,
+      );
+    }
+  }
+  return [...byId.values()];
+}
+
 export function quotaReady(a: Account) {
   return (
     !a.quotaBlocked &&
@@ -102,17 +133,38 @@ export class DispatchQueue {
   private scheduled = false;
   private last?: Account;
   private active = true;
+  private revoked = false;
   draft = blank();
   constructor(
     pair: [Account, Account],
     private preferred: (dir: string) => string | undefined,
+    private savedPair?: () => string | null,
   ) {
     this.pair = [...pair];
     this.owners = pair.map((a) => a.profile.ownerHash || "");
   }
+  // A storage event may arrive after an await, so also check the binding
+  // synchronously before both RPCs. Relinking requires explicit local consent.
+  accepts(value: string | null) {
+    return value === JSON.stringify(this.owners);
+  }
+  revoke() {
+    this.revoked = true;
+    for (const job of this.waiting) job.paused = "关联已变化，请取回核对";
+    changed();
+  }
+  holdsConnection(a: Account) {
+    return (
+      this.intact &&
+      this.pair.includes(a) &&
+      this.waiting.some((job) => !job.paused)
+    );
+  }
   get intact() {
     return (
       this.active &&
+      !this.revoked &&
+      (!this.savedPair || this.accepts(this.savedPair())) &&
       this.pair.every(
         (a, i) =>
           !!this.owners[i] &&
@@ -140,13 +192,14 @@ export class DispatchQueue {
     this.waiting.length = 0;
     this.draft = blank();
   }
-  private candidates(r: Request) {
+  private candidates(r: Request, includeChecking = false) {
     return this.pair.filter(
       (v) =>
         (!r.target || r.target === v.key) &&
         supports(v, r) &&
-        quotaReady(v) &&
-        !v.routingHold,
+        (quotaReady(v) ||
+          (includeChecking && v.quotaChecking && !v.quotaBlocked)) &&
+        (!v.routingHold || (includeChecking && v.readingHistory)),
     );
   }
   decide(r: Request, job?: Waiting): Decision {
@@ -158,8 +211,14 @@ export class DispatchQueue {
     const candidates = this.candidates(r).filter(
       (a) => !job || job.eligible.get(a) === a.epoch,
     );
-    if (!candidates.length)
+    if (!candidates.length) {
+      if (
+        job &&
+        this.candidates(r, true).some((v) => job.eligible.get(v) === v.epoch)
+      )
+        return { queue: true, reason: "等待读取历史或核对额度" };
       return { reason: "没有可分发的账号，请核对额度、模型和待确认任务" };
+    }
     if (r.writable && writes(r.dir))
       return { queue: true, reason: "等待同一项目的写入结束" };
     const free = candidates.filter(
@@ -202,7 +261,7 @@ export class DispatchQueue {
       request: { ...r },
       paused: "",
       preference: this.preferred(r.dir),
-      eligible: new Map(this.candidates(r).map((a) => [a, a.epoch])),
+      eligible: new Map(this.candidates(r, true).map((a) => [a, a.epoch])),
     };
     if (r === this.draft) this.draft = blank(r.dir);
     if (decision.account) this.launch(job, decision.account);

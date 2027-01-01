@@ -69,7 +69,7 @@ import {
   blank,
 } from "./dispatch";
 import { DispatchDesk, LinkPanel } from "./DispatchDesk";
-import { clearRelayData } from "./relay";
+import { clearRelayData, relayWorker } from "./relay";
 import { DraftStore } from "./drafts";
 import { Journal } from "./journal";
 import { SessionTrace } from "./trace";
@@ -351,7 +351,7 @@ function watchQuotaResets() {
 }
 
 // A background Hub must not hold an idle CLI writer indefinitely.
-function watchIdle() {
+function watchIdle(queue: { current?: DispatchQueue }) {
   let idle = false,
     lastActivity = Date.now();
   const setMode = (value: boolean) => {
@@ -368,7 +368,10 @@ function watchIdle() {
     const clients = [...accounts.values()];
     for (const client of clients) {
       client.releaseIdle();
-      if (!document.hasFocus() || document.hidden)
+      if (
+        (!document.hasFocus() || document.hidden) &&
+        !queue.current?.holdsConnection(client)
+      )
         void client.releaseIdleWriter();
     }
     if (!document.hasFocus() || document.hidden)
@@ -462,15 +465,21 @@ function TraceDialog({ account }: { account: Account }) {
   );
 }
 
+function newQueue(pair: [Account, Account]) {
+  return new DispatchQueue(
+    pair,
+    (dir) => links.get(dir),
+    () => preference(pairKey),
+  );
+}
+
 function App() {
   const [deskOpen, setDeskOpen] = useState(false);
   const [deskSearch, setDeskSearch] = useState("");
   const [queueRef] = useState(() => {
     const pair = restorePair(preference(pairKey) ?? "");
     return {
-      current: pair
-        ? new DispatchQueue(pair, (dir) => links.get(dir))
-        : undefined,
+      current: pair ? newQueue(pair) : undefined,
     };
   });
   const queue = queueRef.current;
@@ -483,10 +492,12 @@ function App() {
     [key, setKey] = useState(profiles[0].key);
   const a = accounts.get(key) ?? [...accounts.values()][0],
     c = a.chat,
+    execution = relayWorker(a) ?? a,
     all = [...accounts.values()];
   const [dark, theme] = useState(preference("hubTheme") === "dark"),
     [glow, setGlow] = useState(preference("hubSurface") !== "plain"),
     [panel, show] = useState(true);
+  const [detailChat, setDetailChat] = useState<Account["chat"]>();
   const [modal, dialog] = useState(""),
     [edit, form] = useState<Profile>({ name: "", home: "", key: "" });
   const editStart = useRef<Profile | undefined>(undefined);
@@ -554,7 +565,11 @@ function App() {
     if (split && window.innerWidth < 1140) show(false);
   }
   function link(selected?: [Account, Account]) {
-    if (queue?.pair[0] !== selected?.[0] || queue?.pair[1] !== selected?.[1]) {
+    if (
+      (queue && !queue.intact) ||
+      queue?.pair[0] !== selected?.[0] ||
+      queue?.pair[1] !== selected?.[1]
+    ) {
       if (queue?.pair.some((a) => a.relayPeer || a.chat.allocating)) {
         alert("请等接力或分发提交结束后再更改关联。");
         return;
@@ -564,11 +579,18 @@ function App() {
         !confirm("更改关联将清除本窗口的新任务草稿和等待队列，确定继续？")
       )
         return;
+      const next = selected && newQueue(selected);
+      if (next || queue?.intact) {
+        const value = JSON.stringify(next?.owners ?? []);
+        setPreference(pairKey, value);
+        if (preference(pairKey) !== value) {
+          queue?.revoke();
+          alert("未能保存关联设置，已暂停分发。请核对本机存储和其他窗口。");
+          return;
+        }
+      }
       queue?.stop();
-      const next =
-        selected && new DispatchQueue(selected, (dir) => links.get(dir));
       queueRef.current = next;
-      setPreference(pairKey, JSON.stringify(next?.owners ?? []));
     }
     if (selected) {
       setPair([]);
@@ -615,7 +637,7 @@ function App() {
     )
       dialog("");
   }, [key, a, pair, split, edit.key, accounts.size, modal]);
-  useEffect(watchIdle, []);
+  useEffect(() => watchIdle(queueRef), [queueRef]);
   useEffect(watchQuotaResets, []);
   useEffect(() => {
     let timer: number | undefined;
@@ -651,6 +673,14 @@ function App() {
     updates.addEventListener("task-finished", finished);
     const onStorage = (e: StorageEvent) => {
       if (e.key === "hubProfiles") synchronizeProfiles();
+      const linked = queueRef.current;
+      if (
+        linked &&
+        (e.key === pairKey || e.key === null) &&
+        !linked.accepts(e.newValue)
+      ) {
+        linked.revoke();
+      }
       if (e.key === "hubUsageCleared21") {
         for (const v of accounts.values()) {
           const owner = v.profile.ownerHash;
@@ -729,11 +759,7 @@ function App() {
       }
       if (e.key === "o" && a.ready) {
         e.preventDefault();
-        if (desk)
-          document
-            .querySelector<HTMLButtonElement>(".dispatchTools button")
-            ?.click();
-        else void choose();
+        void openProjectPicker();
       }
       if (e.key === "n") {
         e.preventDefault();
@@ -745,6 +771,8 @@ function App() {
     return () => window.removeEventListener("keydown", keys);
   });
   useEffect(() => {
+    if (modal !== "会话用量" && modal !== "本轮改动") setDetailChat(undefined);
+    else if (detailChat !== execution.chat) dialog("");
     if (
       a.hideHistory &&
       [
@@ -757,7 +785,7 @@ function App() {
       ].includes(modal)
     )
       dialog("");
-  }, [a.hideHistory, modal]);
+  }, [a.hideHistory, modal, detailChat, execution.chat]);
   const scope = unified ? queue!.pair.filter(verified) : [a];
   const search = unified ? deskSearch : a.search;
   const groups = new Map<
@@ -778,6 +806,34 @@ function App() {
     const group = normalize(t.cwd || "");
     if (!groups.has(group)) groups.set(group, { dir: t.cwd, items: [] });
     groups.get(group)!.items.push({ v, t });
+  }
+  async function openProjectPicker() {
+    if (!unified || !queue) return choose();
+    if (desk) {
+      document
+        .querySelector<HTMLButtonElement>(".dispatchTools button")
+        ?.click();
+      return;
+    }
+    const seq = ++intent.current;
+    const dir = await pick();
+    if (
+      !dir ||
+      seq !== intent.current ||
+      queueRef.current !== queue ||
+      !queue.ready ||
+      a.chat !== c
+    )
+      return;
+    if (c.id && sameProject(dir, c.dir)) {
+      focusInput(a);
+      return;
+    }
+    if (
+      !c.id ||
+      confirm("切换项目将进入统一工作台。原会话和草稿会保留，确定切换？")
+    )
+      newTask(dir);
   }
   async function choose(v: Account = a) {
     const chat = v.chat;
@@ -1004,6 +1060,12 @@ function App() {
       accounts.size === 1
     )
       return;
+    if (queueRef.current?.pair.includes(v) && queueRef.current.dirty) {
+      setProblem(
+        "关联组合还有未发任务或草稿。请先在自动分发中取回内容，再移除账号。",
+      );
+      return;
+    }
     if (
       !confirm(
         "移除账号并清除该标签的本机草稿、接力记录、项目绑定、任务历史和用量？本地 Codex 文件将保留。",
@@ -1035,6 +1097,7 @@ function App() {
       setPhase("idle");
     }
     accounts.delete(v.key);
+    if (queueRef.current?.pair.includes(v)) queueRef.current.revoke();
     synchronizeProfiles();
     if (v === a) setKey([...accounts.keys()][0]);
     if (pair.includes(v.key)) {
@@ -1106,7 +1169,7 @@ function App() {
       <div className="brandBar" inert={!!modal}>
         <Logo />
         <strong>Codex Hub</strong>
-        <span className="alpha">Alpha 26</span>
+        <span className="alpha">Alpha 27</span>
         <div className="grow" />
         <button
           className="dispatchSwitch"
@@ -1124,7 +1187,13 @@ function App() {
         >
           <Route />
           <span>
-            {queue?.ready ? (desk ? "分发已开" : "统一工作台") : "自动分发"}
+            {queue?.ready
+              ? desk
+                ? "分发已开"
+                : "统一工作台"
+              : queue?.dirty
+                ? "取回待发内容"
+                : "自动分发"}
           </span>
           {!!queue?.waiting.length && <b>{queue.waiting.length}</b>}
         </button>
@@ -1563,18 +1632,7 @@ function App() {
           </div>
           <button
             disabled={!unified && (!a.ready || a.occupied)}
-            onClick={async () => {
-              if (!unified) return void choose();
-              const seq = ++intent.current;
-              const dir = await pick();
-              if (
-                dir &&
-                intent.current === seq &&
-                queueRef.current === queue &&
-                queue?.intact
-              )
-                newTask(dir);
-            }}
+            onClick={() => void openProjectPicker()}
           >
             <FolderPlus />
             打开项目<kbd>Ctrl O</kbd>
@@ -1656,6 +1714,8 @@ function App() {
               dialog={(name) => {
                 intent.current++;
                 select(v.key);
+                if (name === "会话用量" || name === "本轮改动")
+                  setDetailChat((relayWorker(v) ?? v).chat);
                 if (name === "添加账号") return manage();
                 if (name === "项目账号")
                   setOwner(links.get(v.chat.dir) ?? v.profile.ownerHash ?? "");
@@ -1695,6 +1755,11 @@ function App() {
             </header>
             {modal === "自动分发" ? (
               <LinkPanel
+                key={JSON.stringify(
+                  all
+                    .filter((v) => !v.removedElsewhere && !v.bindingConflict)
+                    .map((v) => v.key),
+                )}
                 all={all}
                 active={a}
                 queue={queue}
@@ -1907,9 +1972,16 @@ function App() {
                   ))}
               </div>
             ) : modal === "会话用量" ? (
-              <UsageDetails task={a.busy && !a.turn ? undefined : c.task} />
+              <UsageDetails
+                task={
+                  detailChat !== execution.chat ||
+                  (execution.busy && !execution.turn)
+                    ? undefined
+                    : execution.chat.task
+                }
+              />
             ) : modal === "本轮改动" ? (
-              <pre>{c.diff}</pre>
+              <pre>{detailChat === execution.chat && execution.chat.diff}</pre>
             ) : modal === "账号管理" ? (
               <>
                 <AccountCenter
